@@ -451,6 +451,20 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
         return std::make_pair(i_layer, n_layer);
     };
 
+    // Mallard's converted attention: the latent + rope-key projection (attn_kv_a_mqa), the per-group up-projections
+    // (attn_k_b, attn_v_b), the frozen dense k_proj whose per-group RMS gives the key scale (attn_k) and the DSA
+    // indexer feed the compressed cache and the top-k selection. Together ~1.5% of the weights: keep them at 8 bits.
+    if (arch == LLM_ARCH_MALLARD) {
+        const bool is_mla = name.find("attn_kv_a_mqa.weight") != std::string::npos ||
+                            name.find("attn_k_b.weight")      != std::string::npos ||
+                            name.find("attn_v_b.weight")      != std::string::npos ||
+                            name.find("attn_k.weight")        != std::string::npos ||
+                            name.find(".indexer.")            != std::string::npos;
+        if (is_mla) {
+            return GGML_TYPE_Q8_0;
+        }
+    }
+
     // for arches that share the same tensor between the token embeddings and the output, we quantize the token embeddings
     // with the quantization of the output tensor
     if (category == tensor_category::OUTPUT || (qs.has_tied_embeddings && category == tensor_category::TOKEN_EMBD)) {
