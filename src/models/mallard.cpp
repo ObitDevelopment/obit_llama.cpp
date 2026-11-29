@@ -2,6 +2,7 @@
 
 #include "llama-kv-cache.h"
 #include "llama-memory-hybrid-idx.h"
+#include "mallard-fmt.h"
 
 #include <algorithm>
 #include <cmath>
@@ -277,32 +278,20 @@ bool llama_mallard_ix_fp8emu() {
     return on;
 }
 
-// FORMAT.md's indexer key format, emulated in fp32 (the parity reference mode, LLAMA_MALLARD_IX_CACHE=fp8emu):
-// sigma = fp16(absmax / 448) (1 when 0), codes = E4M3(x / sigma) rounded to nearest, value = code * sigma. A code has
-// at most 4 significant bits and sigma 11, so the value is exact in fp32. E4M3 rounding: 4 significant bits by a
-// Veltkamp split (c = y (2^20 + 1), hi = c - (c - y)) for |y| > 2^-6, multiples of 2^-9 ((y + 1.5 2^14) - 1.5 2^14)
-// for the subnormal range, saturating at 448. Every step is a separate correctly rounded fp32 op, so on the CPU this
-// is bit-exact with the reference's packing; CUDA builds use -use_fast_math, whose divisions (absmax / 448, x / sigma)
-// are within 2 ulp, so a rare scale or code can land one step off.
-static ggml_tensor * mallard_fp8emu(ggml_context * ctx, ggml_tensor * x) {
-    const int64_t d = x->ne[0];
-    const int64_t n = ggml_nelements(x) / d;
-    ggml_tensor * x2 = ggml_reshape_2d(ctx, ggml_cont(ctx, x), d, n);
-
-    ggml_tensor * sig = ggml_pool_1d(ctx, ggml_abs(ctx, x2), GGML_OP_POOL_MAX, (int) d, (int) d, 0); // [1, n]
-    sig = ggml_div(ctx, sig, ggml_fill(ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1), 448.0f));
-    sig = ggml_cast(ctx, ggml_cast(ctx, sig, GGML_TYPE_F16), GGML_TYPE_F32);
-    sig = ggml_add(ctx, sig, ggml_scale_bias(ctx, ggml_step(ctx, sig), -1.0f, 1.0f));               // 0 -> 1
-
-    ggml_tensor * y  = ggml_div(ctx, x2, sig);
-    ggml_tensor * c  = ggml_scale(ctx, y, 1048577.0f);                                              // 2^20 + 1
-    ggml_tensor * hi = ggml_sub(ctx, c, ggml_sub(ctx, c, y));
-    ggml_tensor * lo = ggml_scale_bias(ctx, ggml_scale_bias(ctx, y, 1.0f, 24576.0f), 1.0f, -24576.0f);
-    ggml_tensor * m  = ggml_step(ctx, ggml_scale_bias(ctx, ggml_abs(ctx, y), 1.0f, -1.0f / 64.0f)); // |y| > 2^-6
-    ggml_tensor * q  = ggml_add(ctx, ggml_mul(ctx, hi, m), ggml_mul(ctx, lo, ggml_scale_bias(ctx, m, -1.0f, 1.0f)));
-    q = ggml_clamp(ctx, q, -448.0f, 448.0f);
-
-    return ggml_reshape(ctx, ggml_mul(ctx, q, sig), x);
+// The reference rounds its activations to the model dtype (h.dtype: bf16 for the release, fp32 for an fp32 checkpoint)
+// at fixed points before the cache quantisers (FORMAT.md 4.3 / 4.6): c, k_pre, k_rope, k_I and q_I are bf16 tensors
+// there. A 4-bit cache turns any input difference into whole-step code flips, so the port rounds at the same points.
+// LLAMA_MALLARD_ACT_BF16=0/1 forces it; by default it is on unless the layer's weights are F32 / F16 (the fp32 tiny
+// parity models, whose reference runs in fp32).
+static bool mallard_act_bf16(const ggml_tensor * w) {
+    static const int env = [] {
+        const char * v = getenv("LLAMA_MALLARD_ACT_BF16");
+        return v && *v ? atoi(v) : -1;
+    }();
+    if (env >= 0) {
+        return env != 0;
+    }
+    return w->type != GGML_TYPE_F32 && w->type != GGML_TYPE_F16;
 }
 
 ggml_tensor * llama_model_mallard::graph::build_layer_attn_mla(
@@ -329,6 +318,9 @@ ggml_tensor * llama_model_mallard::graph::build_layer_attn_mla(
     const int64_t rep = H / G;
 
     const auto * mctx_attn = inp_attn->mctx;
+
+    const bool act_bf16 = mallard_act_bf16(layer.wkv_a_mqa);
+    auto rnd = [&](ggml_tensor * t) { return act_bf16 ? mallard_bf16(ctx0, t) : t; };
 
     // ---------------------------------------------------------------- query side (Qwen3.5's, verbatim)
     ggml_tensor * Qcur_full = build_lora_mm(layer.wq, cur, layer.wq_s); // [2*hd*H, n_tokens]
@@ -361,7 +353,7 @@ ggml_tensor * llama_model_mallard::graph::build_layer_attn_mla(
             ggml_row_size(kva->type, rot), kva->nb[1], ggml_row_size(kva->type, r));
 
     // s_g = rsqrt(mean((W_k,g h)^2) + eps) from the frozen dense k_proj
-    ggml_tensor * kd = build_lora_mm(layer.wk, cur, layer.wk_s);
+    ggml_tensor * kd = rnd(build_lora_mm(layer.wk, cur, layer.wk_s));                        // k_pre (bf16)
     kd = ggml_reshape_3d(ctx0, kd, hd, G, n_tokens);
     ggml_tensor * s_cur = ggml_mean(ctx0, ggml_sqr(ctx0, kd));                  // [1, G, n_tokens]
     s_cur = ggml_exp(ctx0, ggml_scale(ctx0, ggml_log(ctx0, ggml_scale_bias(ctx0, s_cur, 1.0f, eps)), -0.5f));
@@ -370,13 +362,15 @@ ggml_tensor * llama_model_mallard::graph::build_layer_attn_mla(
     ggml_tensor * kn_rope = ggml_view_1d(ctx0, layer.attn_k_norm, rot,  0);
     ggml_tensor * kn_nope = ggml_view_1d(ctx0, layer.attn_k_norm, nope, ggml_row_size(layer.attn_k_norm->type, rot));
 
-    kr = ggml_mul(ctx0, ggml_mul(ctx0, kr, kn_rope), s_cur);                    // [rot, G, n_tokens]
+    kr = ggml_mul(ctx0, ggml_mul(ctx0, kr, s_cur), kn_rope);                    // [rot, G, n_tokens] (kr s) w, as the ref
     kr = ggml_rope_ext(ctx0, kr, inp_pos, nullptr, rot, LLAMA_ROPE_TYPE_NEOX, n_ctx_orig, freq_base, freq_scale,
             ext_factor, attn_factor, beta_fast, beta_slow);
+    kr = rnd(kr);                                                               // k_rope (bf16)
     cb(kr, "k_rope", il);
 
     // cache row: [ c | k^R ]
-    ggml_tensor * k_row = ggml_concat(ctx0, ggml_cont(ctx0, c_cur), ggml_reshape_2d(ctx0, kr, rot * G, n_tokens), 0);
+    c_cur = act_bf16 ? mallard_bf16(ctx0, c_cur) : ggml_cont(ctx0, c_cur);    // c (bf16)
+    ggml_tensor * k_row = ggml_concat(ctx0, c_cur, ggml_reshape_2d(ctx0, kr, rot * G, n_tokens), 0);
     k_row = ggml_reshape_3d(ctx0, k_row, r + rot * G, 1, n_tokens);
     cb(k_row, "k_row", il);
 
@@ -384,17 +378,20 @@ ggml_tensor * llama_model_mallard::graph::build_layer_attn_mla(
     ggml_build_forward_expand(gf, mctx_attn->cpy_v(ctx0, ggml_reshape_3d(ctx0, s_cur, G, 1, n_tokens), inp_attn->get_v_idxs(), il));
 
     // ---------------------------------------------------------------- the lightning indexer: write its key
-    ggml_tensor * qi = build_lora_mm(layer.indexer_attn_q_b, cur);
+    ggml_tensor * qi = rnd(build_lora_mm(layer.indexer_attn_q_b, cur));
     qi = ggml_reshape_3d(ctx0, qi, d_idx, n_idx, n_tokens);
     qi = ggml_rope_ext(ctx0, qi, inp_pos, nullptr, r_idx, LLAMA_ROPE_TYPE_NEOX, n_ctx_orig, freq_base, freq_scale,
             ext_factor, attn_factor, beta_fast, beta_slow);
+    qi = rnd(qi);                                                               // q_I (bf16)
     cb(qi, "indexer_q", il);
 
-    ggml_tensor * ki = build_lora_mm(layer.indexer_attn_k, cur);
+    ggml_tensor * ki = rnd(build_lora_mm(layer.indexer_attn_k, cur));
     ki = ggml_reshape_3d(ctx0, ki, d_idx, 1, n_tokens);
     ki = ggml_rope_ext(ctx0, ki, inp_pos, nullptr, r_idx, LLAMA_ROPE_TYPE_NEOX, n_ctx_orig, freq_base, freq_scale,
             ext_factor, attn_factor, beta_fast, beta_slow);
+    ki = rnd(ki);                                                               // k_I (bf16)
     if (llama_mallard_ix_fp8emu()) {
+        cb(ki, "indexer_k_in", il);
         ki = mallard_fp8emu(ctx0, ki);
     }
     cb(ki, "indexer_k", il);
