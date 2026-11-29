@@ -1,0 +1,403 @@
+# Obit Mallard in llama.cpp (`obit_llama.cpp`)
+
+This fork adds the `mallard` architecture: **Obit Mallard 1.0** is Qwen3.5 with its full-attention layers converted
+to a compressed-KV design. Those layers use an MLA latent cache with a per-layer rank and one rope key per kv group
+(R4), read through a DeepSeek-V3.2-style DSA lightning indexer with top-k selection. The Gated-DeltaNet layers, FFNs,
+norms and embeddings are Qwen3.5's.
+
+The authoritative description of the model is `release/mallard/FORMAT.md` in the Mallard release, together with its
+reference implementation `modeling_mallard.py`. This document covers the port.
+
+Status:
+
+| Area | State |
+|---|---|
+| Arch, converter, quantize rules | Done. |
+| CPU parity on a tiny random model | Passes (see [Parity](#parity)). |
+| UD 3.1 recipe tool | Done (see [Quantization](#quantization)). |
+| CUDA | Builds from stock ggml ops, but is not yet run. |
+| Real-model (9B / 27B) parity | Not yet run. |
+
+## 1. Design
+
+### 1.1 GGUF
+
+`general.architecture = mallard`. The converter writes every Qwen3.5 key, plus:
+
+| key | meaning |
+|---|---|
+| `mallard.attention.kv_lora_rank` | **per-layer array** of the latent rank r_l; 0 on GDN layers |
+| `mallard.attention.rope_group_count` | rope keys cached per token (= kv groups; R4 only) |
+| `mallard.attention.indexer.head_count` / `key_length` | indexer heads H_I, head dim d_I |
+| `mallard.attention.indexer.rope_dimension_count` | RoPE dims of the indexer q / k (the first ones, NeoX) |
+| `mallard.attention.indexer.head_weight` | the constant head weight (0.25); top-k does not depend on it |
+| `mallard.attention.indexer.top_k` | DSA k (4096) |
+
+Every shape comes from the metadata: hidden size, heads, groups, head dim, rope dims, the rank array, the indexer
+dims and the GDN geometry. Nothing is specific to the 9B. Mallard-27B (64 layers, full attention at 3..63 step 4,
+hidden 5120, 24 q heads / 4 groups, head 256, GDN 16 k-heads / 48 v-heads) loads through the same code path.
+
+Tensors in a converted layer, as ggml `ne`:
+
+| GGUF tensor | from HF (`self_attn.`) | ne |
+|---|---|---|
+| `attn_q` | `q_proj` (per head [q, gate]) | {D, 2·H·hd} |
+| `attn_q_norm`, `attn_k_norm` | `q_norm`, `k_norm` (+1 baked in, as Qwen3.5) | {hd} |
+| `attn_k` | `k_scale_proj` (the frozen dense k_proj; only its per-group RMS is used) | {D, G·hd} |
+| `attn_kv_a_mqa` | `[kv_a_proj ; k_rope_proj.reshape(G·rot, D)]` | {D, r + G·rot} |
+| `attn_k_b` | `k_b_proj.transpose(1, 2)` | {nope, r, G} |
+| `attn_v_b` | `v_b_proj` | {r, hd, G} |
+| `attn_output` | `o_proj` | {H·hd, D} |
+| `indexer.attn_q_b`, `indexer.attn_k` | `indexer.q_proj`, `indexer.k_proj` | {D, H_I·d_I}, {D, d_I} |
+
+`k_norm` is kept as its own tensor rather than folded into W_kr / W_uk. Folding would add a bf16 rounding of the
+product that the reference does not have, and applying it in the graph costs one broadcast multiply.
+
+### 1.2 Graph (`src/models/mallard.cpp`)
+
+The GDN layers reuse Qwen3.5's builders: `llama_model_mallard` derives from `llama_model_qwen35`. A converted layer,
+with h the attn_norm output and g = h / (H/G) the group of head h:
+
+```
+q, gate   = attn_q h;  q = rmsnorm(q) * q_norm;  q[:rot] = rope(q[:rot])          (Qwen3.5's query side)
+s_g       = rsqrt(mean((attn_k h)_g^2) + eps)                                    fp32
+c | kr    = attn_kv_a_mqa h;   kr_g = rope(s_g * k_norm[:rot] * kr_g)
+cache row = [ c | kr ] (latent type);  s -> f32 side cache;  k_I = rope(indexer.attn_k h) -> indexer cache
+
+read (absorbed):  q~_h = W_uk,g^T (k_norm[rot:] * q_nope_h)
+                  score = (s_g * q~_h . c + q_rope_h . kr_g) / sqrt(hd)
+                  o_h   = W_uv,g (softmax(score + mask_topk) . c);   out = attn_output(o * sigmoid(gate))
+```
+
+DSA selection runs when n_kv > k:
+
+```
+I = sum_j ReLU(q_I,j . k_I)
+```
+
+The constant head weight is dropped because top-k is scale invariant. Exact zeros (ReLU ties) are replaced by
+-(cell + 1), so ties at the k-th value go to the lowest key index, as FORMAT.md requires. Then:
+
+```
+causal mask -> ggml_top_k -> set_rows (as llm_graph_context::build_attn for DSA) -> mask_topk
+```
+
+Rows with t + 1 <= k select every causal key automatically. When n_kv <= k the indexer is skipped (the dense rule).
+
+Flash attention is forced off for this arch. The per-key, per-group scalar s multiplies only the nope part of the
+score, so it does not fit an FA kernel without rebuilding K.
+
+### 1.3 Cache
+
+The cache is a `llama_memory_hybrid_idx` with three parts:
+
+- **Attention part:** a `llama_kv_cache` with private hparams, one "head" per token per layer.
+  - K row: `[c (r_l) | kr (G·rot)]`.
+  - V row: `[s (G)]` in f32.
+- **Recurrent part:** the GDN states, unchanged.
+- **Indexer part:** the indexer key cache, which follows the attention cache cell for cell.
+
+`-ctk` selects the latent type and `-ctv` the indexer key type. Their f16 default maps to FORMAT.md's formats:
+
+| | latent + rope keys | k_norm scalars s | indexer keys |
+|---|---|---|---|
+| FORMAT.md | q4_1 g32 | 4 × fp32 | FP8 E4M3 + fp16 scale (130 B) |
+| llama.cpp default | `q4_1` (block_q4_1, byte-identical layout) | f32 | `q8_0` (136 B for d_I 128) |
+| `LLAMA_MALLARD_KV_EXACT=1` | `-ctk` as given (e.g. f32) | f32 | `-ctv` as given |
+
+**Bytes per token (9B, 8 converted layers, ranks 768/1024/768/768/1024/768/512/512):**
+
+| | latent | rope keys | s | indexer | total |
+|---|---|---|---|---|---|
+| FORMAT.md (FP8 keys) | 3,840 | 1,280 | 128 | 1,040 | **6,288** |
+| llama.cpp default (q8_0 keys) | 3,840 | 1,280 | 128 | 1,088 | **6,336** (+48 B, +0.8%) |
+| old accounting (bf16 s) | | | 64 | 1,040 | 6,224 |
+
+The general formula per converted layer is 20·r/32 + 20·G·rot/32 + 4·G + 34·d_I/32. For the 27B (16 layers, G = 4,
+rot 64, d_I 128) that gives 0.625 · Σr + 16 · 312 B/token.
+
+**q8_0 vs FP8 for the indexer keys.** ggml has no FP8 type. q8_0 (32-blocks, fp16 scale) is the closest stock type
+with CPU and CUDA kernels. It costs +6 B per token per layer and is about 5x more accurate than FP8 E4M3 with one
+absmax scale:
+
+| keys | FP8 E4M3 relative RMS error | q8_0 relative RMS error |
+|---|---|---|
+| Gaussian | 2.57% | 0.53% |
+| The tiny model's keys | 2.52% | 0.54% |
+
+Being more accurate is not the same as matching: the model was healed and evaluated with FP8 keys, and near-tie
+top-k selections differ between the two formats (see Parity, `default` rows). An exact FP8 emulation is planned (see
+Gaps).
+
+**q4_1 rounding.** This is the difference FORMAT.md §5.1 documents. ggml multiplies by 1/d and rounds half up; the
+reference divides by d and rounds half to even. A code flips by one only at exact half-way points. ggml also stores
+d = 0 for constant blocks where the reference stores 1; both dequantize to the same value.
+
+## 2. Files
+
+| file | change |
+|---|---|
+| `src/llama-arch.{h,cpp}` | `LLM_ARCH_MALLARD`; keys `attention.rope_group_count`, `attention.indexer.rope_dimension_count`, `attention.indexer.head_weight`; hybrid + rs-rollback lists |
+| `src/llama-hparams.{h,cpp}` | `n_lora_kv_arr` (per-layer rank), `n_rope_groups`, `indexer_n_rot`; per-layer K/V head-size override and `no_v_cache` (used only on cache-private hparams copies) |
+| `src/models/mallard.cpp`, `src/models/models.h` | hparams, tensors, graph; qwen35 graph helpers made `protected` plus a no-build ctor (`src/models/qwen35.cpp`) |
+| `src/llama-model.cpp` | factory, rope type (NeoX), `create_memory` for the three-part cache |
+| `src/llama-memory-hybrid{,-idx}.{h,cpp}` | optional private hparams for the attention cache; indexer cache types; K-only indexer cache |
+| `src/llama-kv-cache.cpp` | K-only caches without the MLA convention; no K-shift or attention rotation for Mallard rows |
+| `src/llama-context.cpp` | FA forced off; `-ctv` quantized types allowed without FA; graph node budget |
+| `src/llama-quant.cpp` | Mallard's new tensors kept at Q8_0 (see Quantization) |
+| `gguf-py/gguf/{constants,gguf_writer}.py`, `conversion/{qwen,__init__}.py` | `MODEL_ARCH.MALLARD`, keys, `MallardModel` converter |
+| `tools/imatrix/imatrix.cpp` | do not dereference `src[0]` of source-less nodes (`arange`); it crashed on any graph that has one |
+| `tools/mallard/` | `llama-mallard-logits` (logits dump), `parity_tiny.py`, `ud_recipe.py` |
+
+## 3. Parity
+
+`tools/mallard/parity_tiny.py` builds the release's own tiny test model with `tests/test_parity_tiny.py`'s builders:
+
+- 12 layers, full attention at 3 / 7 / 11, ranks 64 / 96 / 32;
+- 8 heads / 4 groups, head_dim 128, rope 32;
+- indexer 4 × 64, k_tiny = 24;
+- the real Qwen3.5 vocabulary.
+
+It exports the model with `export_mallard.py`, converts it with `convert_hf_to_gguf.py` (F32 and F16) and compares
+llama.cpp's logits against `AutoModelForCausalLM(..., trust_remote_code=True)` in fp32. Each comparison covers:
+
+- T = 20 (< k) and T = 160 (> k);
+- one-shot prefill, chunked prefill (7 / 48) and token-by-token decode.
+
+```
+python tools/mallard/parity_tiny.py --release <Mallard release dir> --tok <Qwen3.5 tokenizer dir> \
+    --work <scratch dir> --json parity.json            # exit 0 = gate passed
+```
+
+Cache modes:
+
+- **exact:** fp32 cache on both sides.
+- **q4:** q4_1 latent, fp32 indexer keys.
+- **default:** each side's shipped formats.
+
+Model variants:
+
+- **attn:** every GDN `out_proj` is zeroed, which isolates the converted attention from upstream GDN numerics.
+- **full:** the model as exported.
+
+The gate is `attn` + `exact`: max |Δlogit| ≤ 1e-4 and top-1 = 1.0 in every run.
+
+| model | cache | T | runs (prefill / chunked / decode) | max \|Δlogit\| | mean KL | top-1 |
+|---|---|---|---|---|---|---|
+| floor: tiny **Qwen3.5 base**, upstream `qwen35` | - | 160 | prefill | 1.5e-3 | 2.4e-8 | 0.994 |
+| attn | exact | 20 | all | ≤ 1.8e-6 | ≤ 4.8e-14 | 1.000 |
+| attn | exact | 160 | all | ≤ 2.0e-6 | ≤ 4.6e-14 | 1.000 |
+| attn | q4 | 160 | all | ≤ 2.0e-4 | ≤ 9.0e-11 | 1.000 |
+| attn | default | 160 | all | 0.92 | 1.8e-3 | 0.63 |
+| full | exact (F32 GGUF) | 20 | all | 2.1e-3 | 5.5e-8 | 1.000 |
+| full | exact (F16 GGUF) | 20 | all | ≤ 6.0e-3 | ≤ 4.1e-7 | ≥ 0.95 |
+| full | exact (F32 GGUF) | 160 | all | 0.58 | 1.4e-4 | 0.925 |
+| full | q4 | 20 | all | 4.2e-2 | 2.2e-5 | 1.000 |
+| full | q4 | 160 | all | 0.43 | 4.1e-4 | 0.76 |
+| full | default | 160 | all | 0.78 | 2.1e-3 | 0.57 |
+
+Logit std on this model is 0.23.
+
+How to read the table:
+
+- With the GDN layers out, the MLA latent read and the DSA selection match the reference to fp32 noise: 2e-6, in
+  prefill and decode, below and above k. With q4_1 the remaining 2e-4 comes from half-way rounding flips.
+- The upstream `qwen35` GDN path differs from transformers' torch fallback by about 1.5e-3 on this tiny model. The
+  unconverted base shows the same gap. In the full model, that noise flips near-tie top-k selections (relative score
+  gaps of 1e-4 at the k-th key). Prefill and decode on each side agree with each other, and the reference agrees with
+  itself to 2e-6.
+- In the `full` / `q4` rows, the same 2e-3 of upstream noise moves the latent across q4_1 rounding boundaries (one
+  code step is a sixteenth of the block range), so it grows to 4e-2 even below k. With the GDN layers out, the same
+  q4 cache matches to 1e-6.
+- In `default` mode, q8_0 vs FP8 keys change near-tie selections. Relative to the tiny model's near-flat logits this
+  is large; FORMAT.md §8 calibrates the same tie effect at 13 points of top-1 on this tiny card.
+
+Still to run: the real-model bars in FORMAT.md §8, against the bf16 reference on an A40.
+
+## 4. Converting, quantizing, running
+
+```sh
+# convert (BF16 keeps the release's bf16 weights bit-exact; F16 / F32 also work)
+python convert_hf_to_gguf.py /path/to/Obit-Mallard-1.0-9B --outtype bf16 --outfile Obit-Mallard-1.0-9B-BF16.gguf
+
+# plain quants (Mallard rules apply: new tensors at Q8_0)
+llama-quantize Obit-Mallard-1.0-9B-BF16.gguf Obit-Mallard-1.0-9B-Q8_0.gguf Q8_0
+llama-quantize --imatrix imatrix-merged.gguf Obit-Mallard-1.0-9B-BF16.gguf Obit-Mallard-1.0-9B-Q4_K_M.gguf Q4_K_M
+
+# Unsloth Dynamic 3.1 quants (section 5)
+llama-quantize --imatrix imatrix-merged.gguf --tensor-type-file recipes/UD-Q4_K_XL/tensor-types.txt \
+    Obit-Mallard-1.0-9B-BF16.gguf Obit-Mallard-1.0-9B-UD-Q4_K_XL.gguf Q4_K_M
+
+# run (FA is off for this arch; -ctk / -ctv default to the q4_1 latent / q8_0 indexer keys)
+llama-completion -m Obit-Mallard-1.0-9B-UD-Q4_K_XL.gguf -c 131072 -ub 128 -ngl 99 -p "..."
+```
+
+Use `-ub` 64-256 for long contexts (see Gaps: the explicit-score path holds n_kv × n_ubatch × H fp32 scores per
+layer). Context shift is not supported (`get_can_shift` = false); this matches Qwen3.5's recurrent layers.
+
+## 5. Quantization
+
+### 5.1 Built-in rules (`src/llama-quant.cpp`)
+
+At every quantized ftype, `llama-quantize` keeps these tensors at **Q8_0**:
+
+- `attn_kv_a_mqa` (the latent and rope-key projection);
+- `attn_k_b` / `attn_v_b` (the per-group up-projections);
+- `attn_k` (whose per-group RMS gives the key scale);
+- `indexer.*`.
+
+The reasons:
+
+- They feed the 4-bit cache and the top-k selection directly, so errors there act on every later token.
+- They are about 1.5% of the weights (9B: about 110 M parameters), so Q8_0 instead of ~4.5 bits costs about 55 MB.
+- `attn_k_b` has 192 columns, which K-quants cannot hold (256-blocks).
+
+`--tensor-type` overrides take precedence, and `--pure` disables the rules.
+
+### 5.2 Unsloth Dynamic 3.1 recipes (`tools/mallard/ud_recipe.py`)
+
+The per-tensor layouts are **Unsloth Dynamic 3.1** (Unsloth, https://unsloth.ai), read from `unsloth/Qwen3.8-27B-GGUF`.
+The older Unsloth Dynamic layouts in `unsloth/Qwen3.5-9B-GGUF` are used for comparison. All credit for the
+recipes goes to Unsloth; this tool only reads and maps them. File names keep the `UD-` prefix
+(e.g. `Obit-Mallard-1.0-9B-UD-Q4_K_XL.gguf`).
+
+```sh
+# 1. layouts from the GGUF headers: HTTP Range requests, header bytes only (~12 MB per file), no token
+python tools/mallard/ud_recipe.py fetch --repo unsloth/Qwen3.8-27B-GGUF --cache ud-cache --pattern '*UD-*'
+python tools/mallard/ud_recipe.py fetch --repo unsloth/Qwen3.5-9B-GGUF  --cache ud-cache --pattern '*UD-*'
+
+# 2. map onto Mallard (a BF16 GGUF, or the release config.json before converting)
+python tools/mallard/ud_recipe.py plan --mallard Obit-Mallard-1.0-9B-BF16.gguf --cache ud-cache \
+    --source unsloth/Qwen3.8-27B-GGUF --compare unsloth/Qwen3.5-9B-GGUF --name Obit-Mallard-1.0-9B --out recipes
+#    -> recipes/<QUANT>/{tensor-types.txt, plan.tsv, quantize.sh}, recipes/summary.json
+
+# 3. imatrix (see 5.3)
+python tools/mallard/ud_recipe.py merge-imatrix --unsloth imatrix_unsloth.gguf [--mallard imatrix-mallard.gguf] \
+    --mallard-gguf Obit-Mallard-1.0-9B-BF16.gguf -o imatrix-merged.gguf
+```
+
+Mapping rules:
+
+- **Tensors Mallard shares with Qwen3.5** take Unsloth's type for the same tensor at the same relative depth. Layer
+  L of an n-layer Mallard maps to the source layer of the same kind (GDN or full attention) with the nearest
+  L_s / (n_s − 1).
+  - For Mallard-27B from the 27B source the mapping is the identity.
+  - For the 9B, the V3.1 27B pattern is resampled to 32 layers.
+  - The healed `attn_q` / `attn_output` and `attn_k` count as shared, since they have the same role.
+- **New tensors** (`attn_kv_a_mqa`, `attn_k_b`, `attn_v_b`, `indexer.*`) take the highest type Unsloth gives that
+  layer's attention q / k / v / output, and at least `--new-floor` (default Q8_0, matching 5.1).
+- A type whose block size does not divide a tensor's columns moves up to a compatible 32-block type.
+
+**9B with V3.1 vs the old 9B layout.** On the 266 tensors both cover, est. GiB counts all tensors and the old 9B
+layout is Qwen3.5's own file without its MTP block:
+
+| quant | est. GiB (Mallard-9B, V3.1 mapped) | old Qwen3.5-9B UD file | same / higher / lower |
+|---|---|---|---|
+| UD-IQ2_XXS | 2.38 | 2.96 | 123 / 39 / 104 |
+| UD-IQ3_XXS | 3.40 | 3.73 | 79 / 67 / 120 |
+| UD-Q2_K_XL | 3.14 | 3.83 | 98 / 53 / 115 |
+| UD-Q3_K_XL | 4.12 | 4.70 | 52 / 50 / 164 |
+| UD-Q4_K_XL | 5.48 | 5.55 | 82 / 51 / 133 |
+| UD-Q5_K_XL | 6.66 | 6.27 | 104 / 52 / 110 |
+| UD-Q6_K_XL | 7.77 | 8.15 | 119 / 43 / 104 |
+| UD-Q8_K_XL | 10.10 | 12.07 | 137 / 17 / 112 |
+
+How V3.1 differs from the old 9B layout:
+
+- **Attention:** full-attention `attn_k` / `attn_output` get more bits at every level.
+- **GDN:** `ssm_out` gets fewer bits (old 9B Q8_0 or F16; V3.1 Q5_K-Q6_K at Q4-Q5), and `ssm_alpha` / `ssm_beta` go
+  from F16 to Q8_0.
+- **FFN:** layers vary by depth instead of being uniform.
+- **Low bits:** at the 2- and 3-bit levels V3.1 is markedly more aggressive (IQ1_S / IQ2_XXS FFNs), because the 27B
+  tolerates that. Carrying it to a 9B by relative depth is the largest risk in this recipe; see open questions.
+- **Alternative:** `--source unsloth/Qwen3.5-9B-GGUF` uses the old 9B layout as is.
+
+### 5.3 imatrix
+
+`merge-imatrix` builds one imatrix from two sources:
+
+- **Unsloth's file** supplies the shared tensors: `imatrix_unsloth.gguf` in the 27B repo, `imatrix_unsloth.gguf_file`
+  in the 9B repo; both are about 5-14 MB.
+- **Mallard's own file**, when given, supplies the rest. Without it:
+  - `attn_kv_a_mqa` and `indexer.*` borrow their layer's `attn_k` entry, since they read the same input h.
+  - `attn_k_b` / `attn_v_b` have no entry, which is fine at Q8_0.
+  - Unsloth's files have no `output.weight` entry.
+
+The Mallard imatrix needs a GPU (for the owner to run):
+
+```sh
+llama-imatrix -m Obit-Mallard-1.0-9B-BF16.gguf -f calibration_datav3.txt -o imatrix-mallard.gguf -ngl 99 -c 8192 -ub 512
+# calibration: bartowski calibration_datav3.txt or tristandruyen calibration_data_v5_rc.txt
+# -c must exceed index_topk (4096) or the indexer never runs and indexer.* get no entry
+```
+
+Add `--prefer-mallard-attn` to also take the healed layers' `attn_q` / `attn_k` / `attn_output` from the Mallard
+imatrix.
+
+## 6. CUDA (A40, sm_86)
+
+```sh
+cmake -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86 \
+      -DGGML_NATIVE=OFF -DLLAMA_CURL=OFF
+cmake --build build-cuda -j 16 --target llama-completion llama-server llama-bench llama-perplexity \
+      llama-imatrix llama-quantize llama-mallard-logits
+# GPU logits for parity: llama-mallard-logits -m M.gguf -i tokens.i32 -o logits.f32 -c <chunk> -ngl 99
+# (raw int32 tokens in, raw f32 [n_tokens, n_vocab] out; -c 1 = token-by-token decode)
+```
+
+The graph uses only stock ggml ops. On the CUDA backend (`ggml_backend_cuda_supports_op`):
+
+| op | CUDA |
+|---|---|
+| mul_mat with 3-D broadcast weights (`attn_k_b`, `attn_v_b`), soft_max_ext with broadcast mask, rope (NeoX), mean, exp / log, concat, repeat, set_rows to q4_1 / q8_0 / f32, cpy q4_1 / q8_0 → f32, fill, arange, step, relu, sigmoid | supported |
+| `top_k` over n_kv | supported with CUB (`GGML_CUDA_USE_CUB`, CUDA ≥ 11.7, the default); without CUB only n_kv ≤ 1024 |
+| cpy q4_1 → f32 of the strided rope-key view (not contiguous across rows) | supported by the type check, **unverified on device** |
+| `ggml_lightning_indexer` (fused DSA scores) | **not used**: the CUDA kernel needs 32 or 64 indexer heads; Mallard has 4 |
+
+## 7. Gaps and open questions
+
+1. **Long-context memory and speed.** The read is an explicit-score absorbed MLA.
+   - Per layer it materializes:
+     - the dequantized latent c (n_kv × r × 4 B) and its transpose;
+     - scores kq (n_kv × n_ubatch × H × 4 B);
+     - the indexer scores (n_kv × 4 × n_ubatch × 4 B).
+   - At 131k context with -ub 512 on the 9B, kq alone is 4.3 GB. With -ub 128 it is about 1.1 GB, plus 1.1 GB for c
+     and its transpose.
+   - Decode re-dequantizes the whole latent each token, roughly 2 GB of traffic per layer at 262k.
+   - Fixes, in priority order:
+     - **(a) Decode gather** (~1 day): `get_rows` of the top-4096 latent rows per query, then attend over those only
+       (FORMAT.md §4.7 recommends this).
+     - **(b) Prefill:** query sub-blocking, or an un-absorbed K/V rebuild into flash attention (~1-2 days).
+     - **(c) Fused indexer:** a 4-head variant of the CUDA lightning-indexer kernel (~1 day).
+2. **FP8 indexer keys.** E4M3 values are exact in f16, so an f16 `[codes | σ]` row (258 B instead of 130) can emulate
+   FORMAT.md's keys bit-exactly. It needs in-graph E4M3 rounding (absmax via `pool_1d`, Veltkamp split, subnormal
+   branch), about 2-3 h. This is worth doing before the real-model parity: q8_0 keys move near-tie selections
+   against the FP8-healed model.
+3. **Real-model parity.** The bf16 reference rounds many intermediates to bf16, while llama.cpp keeps fp32. The
+   FORMAT.md §8 bars are floor-relative, so this should be within them, but it is unmeasured.
+4. **Multi-sequence / unified KV.** Stream views are wired but untested beyond n_seq = 1 and llama-imatrix's
+   16-sequence batches. Two consequences:
+   - The tie-break uses the cell index, which equals key order only for a sequence written in order.
+   - With several sequences sharing a cache, ties at exactly zero may go to the lowest cell instead.
+5. **Context shift / K-shift** is disabled (rope keys are packed inside a quantized row). Session save and restore
+   uses the generic K/V paths and is untested.
+6. **Upstream `qwen35` GDN numerics.** These differ from transformers by about 1.5e-3 logits on the tiny model, the
+   floor row. This is not Mallard-specific, but it bounds the full-model CPU parity.
+7. **UD recipe at low bits for the 9B.** The V3.1 27B pattern makes 9B 2- and 3-bit files 15-20% smaller than
+   Unsloth's own 9B ones. Decide, by measuring KL against BF16 on the 9B, between:
+   - V3.1 mapped by depth;
+   - the old 9B layout;
+   - V3.1 shifted up one level.
+8. **MTP:** none (the release has no MTP head); `create_memory` refuses an MTP context.
+
+### FORMAT.md vs the repo math (noted while porting)
+
+- **Byte total:** 6,288 B/token, because s is fp32; the brief's 6,224 counted s at bf16. llama.cpp's default is
+  6,336 because the indexer keys are q8_0.
+- **q4_1 nibble order:** FORMAT.md uses ggml's (j, j+16). The repo's `scripts/kv_mla/quant.py` packs adjacent pairs.
+  The values are identical, but the byte layouts are not.
+- **q4_1 rounding:** ggml rounds half up through 1/d, while FORMAT.md rounds half to even through division (§5.1
+  acknowledges this). Constant blocks get d = 0 in ggml and 1 in FORMAT.md, which dequantize the same.
+- **Ties:** FORMAT.md breaks ties toward the lowest key index, while the reference's eager arm uses `torch.topk`.
+  This port follows FORMAT.md exactly for ReLU-zero ties; exact positive ties are not tie-broken (measure-zero in
+  fp32).
