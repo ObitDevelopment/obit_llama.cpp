@@ -18,7 +18,7 @@ chunked prefill and token-by-token decode. Cache modes:
 Two model variants: `full` (the tiny release as exported) and `attn` (the same with every Gated-DeltaNet out_proj
 zeroed, so the comparison sees the converted attention without the upstream qwen35 GDN numerics). A `floor` row runs
 the unconverted tiny Qwen3.5 base through the upstream qwen35 arch for scale. The gate (exit code) is the `attn`
-variant: exact cache max |logit diff| <= 1e-4, fp8 cache <= 1e-3, top-1 agreement 1.0 in every run.
+variant: exact cache max |logit diff| <= 1e-4, fp8 cache mean KL <= 1e-4, top-1 agreement 1.0 in every run.
 
 Prints one line per case (max |logit diff|, mean / max KL(ref || llama.cpp), top-1 agreement) and a JSON summary.
 """
@@ -258,10 +258,15 @@ def main():
                         report({"model": vname, "cache": mode, "weights": wt, "seq": sname, "T": len(ids), "k": k,
                                 "run": cname, **stats(lr, ll)})
                         st = res[-1]
-                        # the gate: with the GDN layers out, exact-cache fp32 logits must match to fp32 noise, and
-                        # the emulated FP8 keys must select what the reference's FP8 keys select
-                        bar = {"exact": 1e-4, "fp8": 1e-3}.get(mode)
-                        if vname == "attn" and bar and (st["max_abs"] > bar or st["top1"] < 1.0):
+                        # the gate: with the GDN layers out, exact-cache fp32 logits must match to fp32 noise
+                        # (max |d| <= 1e-4), and the emulated FP8 keys must select what the reference's FP8 keys
+                        # select: mean KL <= 1e-4 (the q8_0-vs-FP8 `default` rows sit at 1.8e-3). The fp8 bar is not
+                        # a max |d| one: its q4_1 latent turns fp32 noise into whole-step code flips whenever a value
+                        # lands within ~1e-6 of a half-way point (one such flip, layer 7 position 90, 1.9e-6 steps
+                        # from the tie, takes token-by-token decode from 6e-5 to 0.16 max |d| at KL 4e-6)
+                        if vname == "attn" and mode == "exact" and (st["max_abs"] > 1e-4 or st["top1"] < 1.0):
+                            failed = True
+                        if vname == "attn" and mode == "fp8" and (st["mean_kl"] > 1e-4 or st["top1"] < 1.0):
                             failed = True
         patch_cache(attn_cls, "default", mod)
 

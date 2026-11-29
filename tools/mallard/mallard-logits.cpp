@@ -12,6 +12,10 @@
 // -k: during the first pass, dump the DSA top-k key set of every full-attention layer at the positions of -kp, as int32
 // records [layer, position, k, k cell indices (unsorted)]. Only queries whose layer ran the indexer are dumped.
 // -ix fp8emu: indexer keys in FORMAT.md's FP8 E4M3 + fp16 scale, emulated (LLAMA_MALLARD_IX_CACHE=fp8emu).
+// -cap: during the first pass, at the positions of -cp, the per-token cache-write tensors of every full-attention layer
+// as records [int32 kind, layer, position, n] + n float32: kind 0 = k_row (latent c | rope keys, before the q4_1
+// write), 1 = the k-norm scalars s, 2 = the indexer key before its cache write (indexer_k_in), 3 = the indexer key as
+// cached (indexer_k: the fp8emu values; with -ix unset it is the same tensor as kind 2 and comes as kind 3 only).
 
 #include "llama.h"
 #include "ggml-backend.h"
@@ -51,16 +55,63 @@ struct topk_dump {
     int32_t            pos0   = 0;     // position of the current ubatch's first token
     std::vector<int32_t> buf;
     int64_t            n_rec  = 0;
+    // -cap: the cache writes' inputs and outputs (f32 rows) at the positions of -cp
+    FILE *             fc     = nullptr;
+    std::set<int32_t>  cpos;
+    std::vector<float> fbuf;
+    int64_t            n_cap  = 0;
 };
+
+// -cap record kinds: the Mallard graph's per-token cache inputs (before quantisation) and the fp8emu output
+static int cap_kind(const char * name) {
+    static const char * names[] = { "k_row-", "k_norm_scale-", "indexer_k_in-", "indexer_k-" };
+    for (int k = 0; k < 4; ++k) {
+        const size_t l = strlen(names[k]);
+        if (strncmp(name, names[k], l) != 0 || !name[l]) {
+            continue;
+        }
+        // exactly "<name>-<layer>": not the "(view)" / "(reshaped)" nodes derived from it
+        bool digits = true;
+        for (const char * c = name + l; *c; ++c) {
+            digits = digits && *c >= '0' && *c <= '9';
+        }
+        if (digits) {
+            return k;
+        }
+    }
+    return -1;
+}
 
 // eval callback: ask for the "top_k-<il>" nodes of the Mallard graph, copy the selected rows out
 static bool topk_cb(struct ggml_tensor * t, bool ask, void * ud) {
     auto * d = (topk_dump *) ud;
-    const bool is_topk = strncmp(t->name, "top_k-", 6) == 0 && t->type == GGML_TYPE_I32;
+    const bool is_topk = d->f && strncmp(t->name, "top_k-", 6) == 0 && t->type == GGML_TYPE_I32;
+    const int  kind    = d->fc && t->type == GGML_TYPE_F32 ? cap_kind(t->name) : -1;
     if (ask) {
-        return is_topk;
+        return is_topk || kind >= 0;
     }
-    if (!is_topk || !d->f) {
+    if (kind >= 0) {
+        if (!ggml_is_contiguous(t)) {
+            return true;
+        }
+        const int32_t il = atoi(strchr(t->name, '-') + 1);
+        const int64_t nr = t->ne[2] * t->ne[3];         // one row per token of the ubatch
+        const int64_t n  = t->ne[0] * t->ne[1];
+        d->fbuf.resize(ggml_nelements(t));
+        ggml_backend_tensor_get(t, d->fbuf.data(), 0, ggml_nbytes(t));
+        for (int64_t r = 0; r < nr; ++r) {
+            const int32_t p = d->pos0 + (int32_t) r;
+            if (!d->cpos.count(p)) {
+                continue;
+            }
+            const int32_t hdr[4] = { kind, il, p, (int32_t) n };
+            fwrite(hdr, sizeof(int32_t), 4, d->fc);
+            fwrite(d->fbuf.data() + r*n, sizeof(float), n, d->fc);
+            d->n_cap++;
+        }
+        return true;
+    }
+    if (!is_topk) {
         return true;
     }
     const int32_t il = atoi(t->name + 6);
@@ -115,6 +166,7 @@ static bool run(llama_context * ctx, const std::vector<llama_token> & tokens, in
 
 int main(int argc, char ** argv) {
     std::string model_path, in_path, out_path, pos_path, dec_path, topk_path, topk_pos_path, ix_mode, fa = "off";
+    std::string cap_path, cap_pos_path;
     int chunk = 0;
     int n_decode = 0;
     int threads = 4;
@@ -137,6 +189,8 @@ int main(int argc, char ** argv) {
         else if (a == "-od")  { dec_path      = next(); }
         else if (a == "-k")   { topk_path     = next(); }
         else if (a == "-kp")  { topk_pos_path = next(); }
+        else if (a == "-cap") { cap_path      = next(); }
+        else if (a == "-cp")  { cap_pos_path  = next(); }
         else if (a == "-t")   { threads       = atoi(next()); }
         else if (a == "-ngl") { n_gpu_layers  = atoi(next()); }
         else if (a == "-ctk") { type_k        = parse_type(next()); }
@@ -146,9 +200,10 @@ int main(int argc, char ** argv) {
         else { fprintf(stderr, "unknown argument %s\n", a.c_str()); return 1; }
     }
     if (model_path.empty() || in_path.empty() || out_path.empty() || (n_decode > 0) != !dec_path.empty() ||
-        topk_path.empty() != topk_pos_path.empty() || (fa != "on" && fa != "off" && fa != "auto")) {
+        topk_path.empty() != topk_pos_path.empty() || cap_path.empty() != cap_pos_path.empty() ||
+        (fa != "on" && fa != "off" && fa != "auto")) {
         fprintf(stderr, "usage: %s -m model.gguf -i tokens.i32 -o logits.f32 [-c chunk] [-p positions.i32] "
-                "[-d n -od decode.f32] [-k topk.i32 -kp positions.i32] [-ctk t] [-ctv t] [-ix fp8emu] [-fa on|off|auto] "
+                "[-d n -od decode.f32] [-k topk.i32 -kp positions.i32] [-cap cap.bin -cp positions.i32] [-ctk t] [-ctv t] [-ix fp8emu] [-fa on|off|auto] "
                 "[-t n] [-ngl n]\n", argv[0]);
         return 1;
     }
@@ -176,6 +231,11 @@ int main(int argc, char ** argv) {
         td.f = fopen(topk_path.c_str(), "wb");
         if (!td.f) { fprintf(stderr, "cannot open %s\n", topk_path.c_str()); return 1; }
     }
+    if (!cap_path.empty()) {
+        for (int32_t p : read_i32(cap_pos_path)) { td.cpos.insert(p); }
+        td.fc = fopen(cap_path.c_str(), "wb");
+        if (!td.fc) { fprintf(stderr, "cannot open %s\n", cap_path.c_str()); return 1; }
+    }
 
     llama_backend_init();
 
@@ -196,7 +256,7 @@ int main(int argc, char ** argv) {
     cparams.flash_attn_type = fa == "on" ? LLAMA_FLASH_ATTN_TYPE_ENABLED :
                               fa == "off" ? LLAMA_FLASH_ATTN_TYPE_DISABLED : LLAMA_FLASH_ATTN_TYPE_AUTO;
     cparams.no_perf         = true;
-    if (td.f) {
+    if (td.f || td.fc) {
         cparams.cb_eval           = topk_cb;
         cparams.cb_eval_user_data = &td;
     }
@@ -208,12 +268,18 @@ int main(int argc, char ** argv) {
 
     FILE * fo = fopen(out_path.c_str(), "wb");
     if (!fo) { fprintf(stderr, "cannot open %s\n", out_path.c_str()); return 1; }
-    const bool ok = run(ctx, tokens, 0, n_tokens, chunk, out_pos, out_pos.empty(), n_vocab, fo, td.f ? &td : nullptr);
+    const bool ok = run(ctx, tokens, 0, n_tokens, chunk, out_pos, out_pos.empty(), n_vocab, fo,
+                        td.f || td.fc ? &td : nullptr);
     fclose(fo);
     if (td.f) {
         fclose(td.f);
         fprintf(stderr, "wrote %lld top-k records to %s\n", (long long) td.n_rec, topk_path.c_str());
         td.f = nullptr;
+    }
+    if (td.fc) {
+        fclose(td.fc);
+        fprintf(stderr, "wrote %lld capture records to %s\n", (long long) td.n_cap, cap_path.c_str());
+        td.fc = nullptr;
     }
     if (!ok) { return 1; }
     fprintf(stderr, "wrote %d x %d logits to %s\n", out_pos.empty() ? n_tokens : (int) out_pos.size(), n_vocab,
