@@ -12,6 +12,12 @@ struct mrope_sections {
     int v[4];
 };
 
+// pos * theta_scale^p in double, rounded once: under -use_fast_math powf is exp2(p log2(x)) approximated (~2e-6
+// relative for the larger exponents, i.e. ~5e-3 rad at position 32k)
+static __device__ __forceinline__ float rope_theta(const float pos, const float theta_scale, const float p) {
+    return (float) ((double) pos * pow((double) theta_scale, (double) p));
+}
+
 static __device__ float rope_yarn_ramp(const float low, const float high, const int i0) {
     const float y = (i0 / 2 - low) / max(0.001f, high - low);
     return 1.0f - min(1.0f, max(0.0f, y));
@@ -33,8 +39,12 @@ static __device__ void rope_yarn(
         // Get n-d magnitude scaling corrected for interpolation
         mscale *= 1.0f + 0.1f * logf(1.0f / freq_scale);
     }
-    cos_theta = cosf(theta) * mscale;
-    sin_theta = sinf(theta) * mscale;
+    // sin / cos in double: under -use_fast_math cosf / sinf are the hardware approximations, whose range reduction
+    // loses ~|theta| * 4e-7 (1e-2 rad at position 32k); the double result rounded once is the fp32 RoPE value
+    double s_d, c_d;
+    sincos((double) theta, &s_d, &c_d);
+    cos_theta = (float) c_d * mscale;
+    sin_theta = (float) s_d * mscale;
     if (!forward) {
         sin_theta *= -1.0f;
     }
@@ -104,7 +114,7 @@ static __global__ void rope_norm(const T *            x,
 
     const int iw = i0 - n_offs; // relative idx
 
-    const float theta_base = pos[i2]*powf(theta_scale, iw/2.0f);
+    const float theta_base = rope_theta(pos[i2], theta_scale, iw/2.0f);
 
     const float freq_factor = has_ff ? freq_factors[iw/2] : 1.0f;
 
@@ -179,7 +189,7 @@ static __global__ void rope_neox(const T *            x,
 
     const int iw = i0 - n_offs; // relative idx
 
-    const float theta_base = pos[i2]*powf(theta_scale, iw/2.0f);
+    const float theta_base = rope_theta(pos[i2], theta_scale, iw/2.0f);
 
     const float freq_factor = has_ff ? freq_factors[iw/2] : 1.0f;
 
@@ -255,23 +265,23 @@ static __global__ void rope_multi(const T *            x,
     float theta_base = 0.0;
     if (is_imrope) {
         if (sector % 3 == 1 && sector < 3 * sections.v[1]) {         // h
-            theta_base = pos[i2 + ne02 * 1] * powf(theta_scale, iw / 2.0f);
+            theta_base = rope_theta(pos[i2 + ne02 * 1], theta_scale, iw / 2.0f);
         } else if (sector % 3 == 2 && sector < 3 * sections.v[2]) {  // w
-            theta_base = pos[i2 + ne02 * 2] * powf(theta_scale, iw / 2.0f);
+            theta_base = rope_theta(pos[i2 + ne02 * 2], theta_scale, iw / 2.0f);
         } else if (sector % 3 == 0 && sector < 3 * sections.v[0]) {  // t
-            theta_base = pos[i2] * powf(theta_scale, iw / 2.0f);
+            theta_base = rope_theta(pos[i2], theta_scale, iw / 2.0f);
         } else {
-            theta_base = pos[i2 + ne02 * 3] * powf(theta_scale, iw / 2.0f);
+            theta_base = rope_theta(pos[i2 + ne02 * 3], theta_scale, iw / 2.0f);
         }
     } else {
         if (sector < sections.v[0]) {
-            theta_base = pos[i2] * powf(theta_scale, iw / 2.0f);
+            theta_base = rope_theta(pos[i2], theta_scale, iw / 2.0f);
         } else if (sector >= sections.v[0] && sector < sec_w) {
-            theta_base = pos[i2 + ne02 * 1] * powf(theta_scale, iw / 2.0f);
+            theta_base = rope_theta(pos[i2 + ne02 * 1], theta_scale, iw / 2.0f);
         } else if (sector >= sec_w && sector < sec_w + sections.v[2]) {
-            theta_base = pos[i2 + ne02 * 2] * powf(theta_scale, iw / 2.0f);
+            theta_base = rope_theta(pos[i2 + ne02 * 2], theta_scale, iw / 2.0f);
         } else if (sector >= sec_w + sections.v[2]) {
-            theta_base = pos[i2 + ne02 * 3] * powf(theta_scale, iw / 2.0f);
+            theta_base = rope_theta(pos[i2 + ne02 * 3], theta_scale, iw / 2.0f);
         }
     }
 
@@ -334,10 +344,10 @@ static __global__ void rope_vision(const T *            x,
     float theta_base = 0.0;
     if (sector < sections.v[0]) {
         const int p = sector;
-        theta_base  = pos[i2] * powf(theta_scale, p);
+        theta_base  = rope_theta(pos[i2], theta_scale, p);
     } else if (sector >= sections.v[0] && sector < sec_w) {
         const int p = sector - sections.v[0];
-        theta_base  = pos[i2 + ne02] * powf(theta_scale, p);
+        theta_base  = rope_theta(pos[i2 + ne02], theta_scale, p);
     }
 
     const float freq_factor = has_ff ? freq_factors[i0/2] : 1.0f;
@@ -775,7 +785,7 @@ static __global__ void rms_norm_mul_rope_f32(
             continue;
         }
 
-        const float theta_base  = pos[channel]*powf(theta_scale, i0/2.0f);
+        const float theta_base  = rope_theta(pos[channel], theta_scale, i0/2.0f);
         const float freq_factor = has_ff ? freq_factors[i0/2] : 1.0f;
 
         float cos_theta;

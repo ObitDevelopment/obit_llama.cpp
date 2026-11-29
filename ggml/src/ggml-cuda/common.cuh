@@ -1413,6 +1413,16 @@ struct ggml_cuda_stream_context {
     }
 };
 
+// NVIDIA_TF32_OVERRIDE=0 (NVIDIA's switch, which cuBLAS also honours): no TF32 anywhere, so F32 x F32 matmuls are
+// IEEE fp32 (an exactness / parity mode; the default keeps TF32 for F32 GEMMs on Ampere+)
+static inline bool ggml_cuda_tf32_allowed() {
+    static const bool allowed = [] {
+        const char * v = getenv("NVIDIA_TF32_OVERRIDE");
+        return !(v != nullptr && v[0] == '0' && v[1] == '\0');
+    }();
+    return allowed;
+}
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -1502,7 +1512,8 @@ struct ggml_backend_cuda_context {
         if (cublas_handles[device][curr_stream_no] == nullptr) {
             ggml_cuda_set_device(device);
             CUBLAS_CHECK(cublasCreate(&cublas_handles[device][curr_stream_no]));
-            CUBLAS_CHECK(cublasSetMathMode(cublas_handles[device][curr_stream_no], CUBLAS_TF32_TENSOR_OP_MATH));
+            CUBLAS_CHECK(cublasSetMathMode(cublas_handles[device][curr_stream_no],
+                ggml_cuda_tf32_allowed() ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_DEFAULT_MATH));
             CUBLAS_CHECK(cublasSetStream(cublas_handles[device][curr_stream_no], stream()));
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && (CUBLAS_VER_MAJOR > 11 || (CUBLAS_VER_MAJOR == 11 && CUBLAS_VER_MINOR >= 2))
             if (cublas_workspace_sizes[device] == 0) {

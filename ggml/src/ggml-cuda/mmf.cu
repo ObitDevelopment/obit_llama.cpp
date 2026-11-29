@@ -179,8 +179,14 @@ bool ggml_cuda_should_use_mmf(enum ggml_type type, int cc, int warp_size, const 
     }
 
     switch (type) {
-        case GGML_TYPE_F32:
+        case GGML_TYPE_F32: {
+            // the F32 kernel runs TF32 MMA (operands truncated to 10 mantissa bits). NVIDIA_TF32_OVERRIDE=0, which
+            // already turns TF32 off in cuBLAS, makes every F32 x F32 matmul IEEE fp32 (cuBLAS takes these too).
+            if (!ggml_cuda_tf32_allowed() && GGML_CUDA_CC_IS_NVIDIA(cc)) {
+                return false;
+            }
             return ampere_mma_available(cc) || amd_mfma_available(cc);
+        }
         case GGML_TYPE_F16:
             return volta_mma_available(cc) || turing_mma_available(cc) || amd_wmma_available(cc) || amd_mfma_available(cc);
         case GGML_TYPE_BF16:
