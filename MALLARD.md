@@ -104,6 +104,7 @@ The cache is a `llama_memory_hybrid_idx` with three parts:
 | FORMAT.md | q4_1 g32 | 4 × fp32 | FP8 E4M3 + fp16 scale (130 B) |
 | llama.cpp default | `q4_1` (block_q4_1, byte-identical layout) | f32 | `q8_0` (136 B for d_I 128) |
 | `LLAMA_MALLARD_KV_EXACT=1` | `-ctk` as given (e.g. f32) | f32 | `-ctv` as given |
+| `LLAMA_MALLARD_IX_CACHE=fp8emu` | (unchanged) | f32 | FORMAT.md's FP8 E4M3 + fp16 scale, emulated, held in f32 (512 B) |
 
 **Bytes per token (9B, 8 converted layers, ranks 768/1024/768/768/1024/768/512/512):**
 
@@ -126,8 +127,24 @@ absmax scale:
 | The tiny model's keys | 2.52% | 0.54% |
 
 Being more accurate is not the same as matching: the model was healed and evaluated with FP8 keys, and near-tie
-top-k selections differ between the two formats (see Parity, `default` rows). An exact FP8 emulation is planned (see
-Gaps).
+top-k selections differ between the two formats (see Parity, `default` rows).
+
+**fp8emu: the FP8 parity reference (opt-in, not a release format).** `LLAMA_MALLARD_IX_CACHE=fp8emu` (or
+`llama-mallard-logits -ix fp8emu`) packs the indexer keys exactly as FORMAT.md does, in the graph:
+
+- σ = fp16(absmax / 448), or 1 for an all-zero key;
+- codes = E4M3(k / σ), round to nearest even, saturating at 448;
+- the stored value is code·σ.
+
+The E4M3 rounding is a Veltkamp split to 4 significant bits for |y| > 2⁻⁶, plus multiples of 2⁻⁹ in the subnormal
+range. A code has at most 4 significant bits and σ has 11, so code·σ is exact in fp32. The cache holds those values in
+f32, which costs 512 B per layer instead of 130; at 9.3 kB/token on the 9B this is a parity tool, not a format.
+
+On the CPU this matches the reference's `fp8_pack` / `fp8_unpack` bit for bit: 0 mismatches over 3.07 M elements,
+covering Gaussian rows, 10⁻⁶ to 10³ magnitudes, heavy tails, zero rows and exact E4M3 midpoints. CUDA builds use
+`-use_fast_math`, whose divisions (absmax / 448, k / σ) are within 2 ulp, so a rare scale or code can land one step
+off. q8_0 stays the default unless the real-model rule in §3.1 says otherwise. The fallback is a real 1-byte FP8
+storage type with CPU and CUDA kernels.
 
 **q4_1 rounding.** This is the difference FORMAT.md §5.1 documents. ggml multiplies by 1/d and rounds half up; the
 reference divides by d and rounds half to even. A code flips by one only at exact half-way points. ggml also stores
@@ -147,7 +164,7 @@ d = 0 for constant blocks where the reference stores 1; both dequantize to the s
 | `src/llama-quant.cpp` | Mallard's new tensors kept at Q8_0 (see Quantization) |
 | `gguf-py/gguf/{constants,gguf_writer}.py`, `conversion/{qwen,__init__}.py` | `MODEL_ARCH.MALLARD`, keys, `MallardModel` converter |
 | `tools/imatrix/imatrix.cpp` | do not dereference `src[0]` of source-less nodes (`arange`); it crashed on any graph that has one |
-| `tools/mallard/` | `llama-mallard-logits` (logits dump), `parity_tiny.py`, `ud_recipe.py` |
+| `tools/mallard/` | `llama-mallard-logits` (logits at chosen positions, decode-vs-prefill tail, DSA top-k dump), `parity_tiny.py`, `ud_recipe.py` |
 
 ## 3. Parity
 
@@ -174,13 +191,15 @@ Cache modes:
 - **exact:** fp32 cache on both sides.
 - **q4:** q4_1 latent, fp32 indexer keys.
 - **default:** each side's shipped formats.
+- **fp8:** the reference as shipped vs llama.cpp's q4_1 latent + `fp8emu` indexer keys.
 
 Model variants:
 
 - **attn:** every GDN `out_proj` is zeroed, which isolates the converted attention from upstream GDN numerics.
 - **full:** the model as exported.
 
-The gate is `attn` + `exact`: max |Δlogit| ≤ 1e-4 and top-1 = 1.0 in every run.
+The gate is on the `attn` variant: max |Δlogit| ≤ 1e-4 with the `exact` cache, ≤ 1e-3 with the `fp8` cache, and
+top-1 = 1.0 in every run.
 
 | model | cache | T | runs (prefill / chunked / decode) | max \|Δlogit\| | mean KL | top-1 |
 |---|---|---|---|---|---|---|
@@ -189,12 +208,14 @@ The gate is `attn` + `exact`: max |Δlogit| ≤ 1e-4 and top-1 = 1.0 in every ru
 | attn | exact | 160 | all | ≤ 2.0e-6 | ≤ 4.6e-14 | 1.000 |
 | attn | q4 | 160 | all | ≤ 2.0e-4 | ≤ 9.0e-11 | 1.000 |
 | attn | default | 160 | all | 0.92 | 1.8e-3 | 0.63 |
+| attn | fp8 | 160 | all | ≤ 1.9e-4 | ≤ 8.6e-11 | 1.000 |
 | full | exact (F32 GGUF) | 20 | all | 2.1e-3 | 5.5e-8 | 1.000 |
 | full | exact (F16 GGUF) | 20 | all | ≤ 6.0e-3 | ≤ 4.1e-7 | ≥ 0.95 |
 | full | exact (F32 GGUF) | 160 | all | 0.58 | 1.4e-4 | 0.925 |
 | full | q4 | 20 | all | 4.2e-2 | 2.2e-5 | 1.000 |
 | full | q4 | 160 | all | 0.43 | 4.1e-4 | 0.76 |
 | full | default | 160 | all | 0.78 | 2.1e-3 | 0.57 |
+| full | fp8 | 160 | all | 0.39 | 4.9e-4 | 0.76 |
 
 Logit std on this model is 0.23.
 
@@ -210,9 +231,35 @@ How to read the table:
   code step is a sixteenth of the block range), so it grows to 4e-2 even below k. With the GDN layers out, the same
   q4 cache matches to 1e-6.
 - In `default` mode, q8_0 vs FP8 keys change near-tie selections. Relative to the tiny model's near-flat logits this
-  is large; FORMAT.md §8 calibrates the same tie effect at 13 points of top-1 on this tiny card.
+  is large; FORMAT.md §8 calibrates the same tie effect at 13 points of top-1 on this tiny card. With the emulated FP8
+  keys (`fp8`), the attn variant matches as closely as the q4 row: the same selections as the reference.
 
-Still to run: the real-model bars in FORMAT.md §8, against the bf16 reference on an A40.
+### 3.1 Real-model parity (9B, H100)
+
+The 9B run is the release tree's GGUF build job with `mallard_gguf_parity.py`.
+
+**Inputs:**
+- held-out rows of 8k and 32k tokens, plus short chat prompts;
+- logits at 1,024 evenly spaced positions per row, plus the last 64, which are also decoded token by token;
+- the DSA top-k sets at 16 positions per row, in every converted layer.
+
+**Runs**, each compared against its HF reference:
+
+| llama.cpp run | compared with |
+|---|---|
+| `fp8emu` | the release as shipped |
+| `q8` (defaults) | the release as shipped |
+| `exact` | the release with an fp32 cache |
+| upstream `qwen35` BF16 GGUF (the floor) | HF Qwen3.5-9B |
+
+**Bars**, registered in the script header before the run. They apply per set, over all positions and over positions
+≥ 4096:
+- **G1, port exactness.** `fp8emu` KL ≤ 2·max(floor KL, 1e-4), and top-1 ≥ the floor's − 0.5 pp.
+- **G3, decode.** Decode vs prefill KL ≤ 2× the floor's decode vs prefill, and top-1 within 0.5 pp of it.
+- **G2, the default decision.** `q8` KL ≤ 2× `fp8emu` KL, and top-1 within 0.5 pp of `fp8emu`. If this passes, q8_0
+  stays the default; if it misses, the format is revisited with a 1-byte FP8 type.
+- **Diagnostic.** The `exact` row against the G1 bar separates cache rounding from port error. It also confirms or
+  refutes the tiny-model reading that the full-model gap is upstream GDN numerics.
 
 ## 4. Converting, quantizing, running
 
@@ -342,6 +389,7 @@ cmake -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DCMAKE_C
 cmake --build build-cuda -j 16 --target llama-completion llama-server llama-bench llama-perplexity \
       llama-imatrix llama-quantize llama-mallard-logits
 # GPU logits for parity: llama-mallard-logits -m M.gguf -i tokens.i32 -o logits.f32 -c <chunk> -ngl 99
+#   [-p positions.i32] [-d N -od decode.f32] [-k topk.i32 -kp positions.i32] [-ix fp8emu] [-fa on|off|auto]
 # (raw int32 tokens in, raw f32 [n_tokens, n_vocab] out; -c 1 = token-by-token decode)
 ```
 
@@ -369,10 +417,9 @@ The graph uses only stock ggml ops. On the CUDA backend (`ggml_backend_cuda_supp
        (FORMAT.md §4.7 recommends this).
      - **(b) Prefill:** query sub-blocking, or an un-absorbed K/V rebuild into flash attention (~1-2 days).
      - **(c) Fused indexer:** a 4-head variant of the CUDA lightning-indexer kernel (~1 day).
-2. **FP8 indexer keys.** E4M3 values are exact in f16, so an f16 `[codes | σ]` row (258 B instead of 130) can emulate
-   FORMAT.md's keys bit-exactly. It needs in-graph E4M3 rounding (absmax via `pool_1d`, Veltkamp split, subnormal
-   branch), about 2-3 h. This is worth doing before the real-model parity: q8_0 keys move near-tie selections
-   against the FP8-healed model.
+2. **FP8 indexer keys.** The emulation exists as an opt-in parity mode (`fp8emu`, §1.3). If the real-model G2 rule
+   fails, the fix is a 1-byte GGML FP8 E4M3 type (row = 128 codes + fp16 σ = 130 B), which needs set_rows and
+   cpy-to-f32 on CPU and CUDA: about 1-2 days.
 3. **Real-model parity.** The bf16 reference rounds many intermediates to bf16, while llama.cpp keeps fp32. The
    FORMAT.md §8 bars are floor-relative, so this should be within them, but it is unmeasured.
 4. **Multi-sequence / unified KV.** Stream views are wired but untested beyond n_seq = 1 and llama-imatrix's
