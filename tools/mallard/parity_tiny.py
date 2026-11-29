@@ -13,11 +13,12 @@ chunked prefill and token-by-token decode. Cache modes:
   exact    reference cache stored as fp32 (q4 / fp8 packing patched out)  vs  LLAMA_MALLARD_KV_EXACT=1 -ctk f32 -ctv f32
   q4       reference q4_1 latent + fp32 indexer keys                      vs  LLAMA_MALLARD_KV_EXACT=1 -ctk q4_1 -ctv f32
   default  reference as shipped (q4_1 latent, FP8 E4M3 indexer keys)      vs  llama.cpp defaults (q4_1 latent, q8_0 keys)
+  fp8      reference as shipped                                           vs  q4_1 latent + emulated FP8 keys (-ix fp8emu)
 
 Two model variants: `full` (the tiny release as exported) and `attn` (the same with every Gated-DeltaNet out_proj
 zeroed, so the comparison sees the converted attention without the upstream qwen35 GDN numerics). A `floor` row runs
 the unconverted tiny Qwen3.5 base through the upstream qwen35 arch for scale. The gate (exit code) is the `attn`
-variant with the exact cache: max |logit diff| <= 1e-4 and top-1 agreement 1.0 in every run.
+variant: exact cache max |logit diff| <= 1e-4, fp8 cache <= 1e-3, top-1 agreement 1.0 in every run.
 
 Prints one line per case (max |logit diff|, mean / max KL(ref || llama.cpp), top-1 agreement) and a JSON summary.
 """
@@ -102,7 +103,7 @@ def patch_cache(attn_cls, mode, mod):
     import torch
     if not hasattr(attn_cls, "_orig_pack"):
         attn_cls._orig_pack, attn_cls._orig_unpack = attn_cls.pack, attn_cls.unpack
-    if mode == "default":
+    if mode in ("default", "fp8"):
         attn_cls.pack, attn_cls.unpack = attn_cls._orig_pack, attn_cls._orig_unpack
         return
 
@@ -142,7 +143,7 @@ def ref_logits(model, ids, chunk):
     return torch.cat(out, 0).numpy()
 
 
-def llama_logits(a, gguf, ids, chunk, ctk, ctv, exact, work, n_vocab):
+def llama_logits(a, gguf, ids, chunk, ctk, ctv, exact, work, n_vocab, ix=None):
     tok = os.path.join(work, "tokens.i32")
     np.asarray(ids, dtype=np.int32).tofile(tok)
     out = os.path.join(work, "logits.f32")
@@ -151,7 +152,7 @@ def llama_logits(a, gguf, ids, chunk, ctk, ctv, exact, work, n_vocab):
     if exact:
         env["LLAMA_MALLARD_KV_EXACT"] = "1"
     run([os.path.join(a.bin, "llama-mallard-logits"), "-m", gguf, "-i", tok, "-o", out, "-c", str(chunk),
-         "-ctk", ctk, "-ctv", ctv, "-t", str(a.threads)], env=env)
+         "-ctk", ctk, "-ctv", ctv, "-t", str(a.threads), "-ngl", str(a.ngl), *(("-ix", ix) if ix else ())], env=env)
     return np.fromfile(out, dtype=np.float32).reshape(len(ids), n_vocab)
 
 
@@ -190,6 +191,7 @@ def main():
     ap.add_argument("--work", required=True, help="scratch dir for the tiny model and GGUFs")
     ap.add_argument("--bin", default=os.path.join(ROOT, "build", "bin"))
     ap.add_argument("--threads", type=int, default=4)
+    ap.add_argument("--ngl", type=int, default=0, help="llama.cpp GPU layers (a CUDA build: 99)")
     ap.add_argument("--vocab", type=int, default=248320, help="tiny model vocab (the tokenizer's: Qwen3.5 248320)")
     ap.add_argument("--json", default=None)
     a = ap.parse_args()
@@ -230,14 +232,15 @@ def main():
             "run": "prefill", **stats(lr, ll)})
 
     variants = {"attn": attn_only(release, a.work), "full": release}
-    llama_cfg = {"exact": ("f32", "f32", True), "q4": ("q4_1", "f32", True), "default": ("f16", "f16", False)}
+    llama_cfg = {"exact": ("f32", "f32", True, None), "q4": ("q4_1", "f32", True, None),
+                 "default": ("f16", "f16", False, None), "fp8": ("f16", "f16", False, "fp8emu")}
     for vname, vdir in variants.items():
         ggufs = {t: convert(vdir, a.work, t, f"tiny-{vname}") for t in ("f32", "f16")}
         model = AutoModelForCausalLM.from_pretrained(vdir, trust_remote_code=True, dtype=torch.float32).eval()
         attn_cls = type(model.model.layers[3].self_attn)
         mod = sys.modules[attn_cls.__module__]
         n_vocab = model.lm_head.weight.shape[0]
-        for mode, (ctk, ctv, exact) in llama_cfg.items():
+        for mode, (ctk, ctv, exact, ix) in llama_cfg.items():
             patch_cache(attn_cls, mode, mod)
             for sname, ids in seqs.items():
                 chunks = {"prefill": len(ids), "chunk7": 7, "decode": 1} if sname == "short" else \
@@ -247,12 +250,14 @@ def main():
                     for wt, gguf in ggufs.items():
                         if wt != "f32" and (mode != "exact" or vname != "full"):
                             continue
-                        ll = llama_logits(a, gguf, ids, chunk, ctk, ctv, exact, a.work, n_vocab)
+                        ll = llama_logits(a, gguf, ids, chunk, ctk, ctv, exact, a.work, n_vocab, ix)
                         report({"model": vname, "cache": mode, "weights": wt, "seq": sname, "T": len(ids), "k": k,
                                 "run": cname, **stats(lr, ll)})
                         st = res[-1]
-                        # the gate: with the GDN layers out, exact-cache fp32 logits must match to fp32 noise
-                        if vname == "attn" and mode == "exact" and (st["max_abs"] > 1e-4 or st["top1"] < 1.0):
+                        # the gate: with the GDN layers out, exact-cache fp32 logits must match to fp32 noise, and
+                        # the emulated FP8 keys must select what the reference's FP8 keys select
+                        bar = {"exact": 1e-4, "fp8": 1e-3}.get(mode)
+                        if vname == "attn" and bar and (st["max_abs"] > bar or st["top1"] < 1.0):
                             failed = True
         patch_cache(attn_cls, "default", mod)
 
@@ -263,7 +268,7 @@ def main():
     kf = {"tiny_keys": key_format_error(keys), "gaussian": key_format_error(torch.randn(4096, 128))}
     print("indexer key formats:", json.dumps(kf))
 
-    summary = {"cases": res, "key_formats": kf, "attn_exact_pass": not failed}
+    summary = {"cases": res, "key_formats": kf, "gate_pass": not failed}
     if a.json:
         json.dump(summary, open(a.json, "w"), indent=2)
     print("MALLARD-PARITY", "OK" if not failed else "FAIL")
