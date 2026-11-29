@@ -241,6 +241,9 @@ def main():
     for vname, vdir in variants.items():
         ggufs = {t: convert(vdir, a.work, t, f"tiny-{vname}") for t in ("f32", "f16")}
         model = AutoModelForCausalLM.from_pretrained(vdir, trust_remote_code=True, dtype=torch.float32).eval()
+        # the whole-cache read for one-token steps too: the release's gathered decode reads
+        # records through unpack_m / fp8_unpack, which patch_cache's exact / q4 modes do not replace
+        model.config.mallard_reference_decode = True
         attn_cls = type(model.model.layers[3].self_attn)
         mod = sys.modules[attn_cls.__module__]
         n_vocab = model.lm_head.weight.shape[0]
