@@ -2269,7 +2269,11 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                 const bool kv_exact = kv_exact_env && atoi(kv_exact_env) != 0;
 
                 const ggml_type type_lat = (!kv_exact && params.type_k == GGML_TYPE_F16) ? GGML_TYPE_Q4_1 : params.type_k;
-                const ggml_type type_idx = (!kv_exact && params.type_v == GGML_TYPE_F16) ? GGML_TYPE_Q8_0 : params.type_v;
+                // LLAMA_MALLARD_IX_CACHE=fp8emu: FORMAT.md's FP8 keys, emulated in the graph and held exactly in f32
+                // (512 B per layer per token; the parity reference mode, not a release format)
+                const bool ix_fp8emu = llama_mallard_ix_fp8emu();
+                const ggml_type type_idx = ix_fp8emu ? GGML_TYPE_F32 :
+                    (!kv_exact && params.type_v == GGML_TYPE_F16) ? GGML_TYPE_Q8_0 : params.type_v;
                 const ggml_type type_s   = GGML_TYPE_F32; // FORMAT.md: 4 x fp32 per token
 
                 const uint32_t n_rope_el = hparams.n_rope_groups * hparams.n_rot();
@@ -2300,8 +2304,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     }
                 }
 
-                LLAMA_LOG_INFO("%s: mallard cache: latent+rope %s, k_norm scalars %s, indexer keys %s\n", __func__,
-                        ggml_type_name(type_lat), ggml_type_name(type_s), ggml_type_name(type_idx));
+                LLAMA_LOG_INFO("%s: mallard cache: latent+rope %s, k_norm scalars %s, indexer keys %s%s\n", __func__,
+                        ggml_type_name(type_lat), ggml_type_name(type_s), ggml_type_name(type_idx),
+                        ix_fp8emu ? " (fp8emu: E4M3 x fp16 scale values)" : "");
 
                 llama_memory_hybrid::layer_filter_cb filter_attn = [&](uint32_t il) {
                     return il < hparams.n_layer() && !hparams.is_recr(il);

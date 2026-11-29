@@ -5,6 +5,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+#include <string>
 
 // Obit Mallard 1.0: Qwen3.5's hybrid with compressed full-attention layers.
 //
@@ -17,7 +21,8 @@
 //   K^nope_g = s_g * w[rot:] * W_uk,g c                          [nope]      (attn_k_b)
 //   V_g      = W_uv,g c                                          [hd]        (attn_v_b)
 //
-// The cache holds c and k^R (one q4_1 row per token), s (fp32) and the roped indexer key (8-bit). The read is the
+// The cache holds c and k^R (one q4_1 row per token), s (fp32) and the roped indexer key (q8_0; FORMAT.md's FP8 E4M3
+// emulated with LLAMA_MALLARD_IX_CACHE=fp8emu). The read is the
 // absorbed one: per head h of group g,
 //
 //   q~_h     = W_uk,g^T (w[rot:] * q^nope_h)                     [r]
@@ -258,6 +263,48 @@ static ggml_tensor * mallard_f32(ggml_context * ctx, ggml_tensor * t) {
     return ggml_cast(ctx, t, GGML_TYPE_F32);
 }
 
+bool llama_mallard_ix_fp8emu() {
+    static const bool on = [] {
+        const char * v = getenv("LLAMA_MALLARD_IX_CACHE");
+        if (!v || !*v) {
+            return false;
+        }
+        if (strcmp(v, "fp8emu") != 0) {
+            throw std::runtime_error(std::string("mallard: unknown LLAMA_MALLARD_IX_CACHE '") + v + "' (fp8emu)");
+        }
+        return true;
+    }();
+    return on;
+}
+
+// FORMAT.md's indexer key format, emulated in fp32 (the parity reference mode, LLAMA_MALLARD_IX_CACHE=fp8emu):
+// sigma = fp16(absmax / 448) (1 when 0), codes = E4M3(x / sigma) rounded to nearest, value = code * sigma. A code has
+// at most 4 significant bits and sigma 11, so the value is exact in fp32. E4M3 rounding: 4 significant bits by a
+// Veltkamp split (c = y (2^20 + 1), hi = c - (c - y)) for |y| > 2^-6, multiples of 2^-9 ((y + 1.5 2^14) - 1.5 2^14)
+// for the subnormal range, saturating at 448. Every step is a separate correctly rounded fp32 op, so on the CPU this
+// is bit-exact with the reference's packing; CUDA builds use -use_fast_math, whose divisions (absmax / 448, x / sigma)
+// are within 2 ulp, so a rare scale or code can land one step off.
+static ggml_tensor * mallard_fp8emu(ggml_context * ctx, ggml_tensor * x) {
+    const int64_t d = x->ne[0];
+    const int64_t n = ggml_nelements(x) / d;
+    ggml_tensor * x2 = ggml_reshape_2d(ctx, ggml_cont(ctx, x), d, n);
+
+    ggml_tensor * sig = ggml_pool_1d(ctx, ggml_abs(ctx, x2), GGML_OP_POOL_MAX, (int) d, (int) d, 0); // [1, n]
+    sig = ggml_div(ctx, sig, ggml_fill(ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1), 448.0f));
+    sig = ggml_cast(ctx, ggml_cast(ctx, sig, GGML_TYPE_F16), GGML_TYPE_F32);
+    sig = ggml_add(ctx, sig, ggml_scale_bias(ctx, ggml_step(ctx, sig), -1.0f, 1.0f));               // 0 -> 1
+
+    ggml_tensor * y  = ggml_div(ctx, x2, sig);
+    ggml_tensor * c  = ggml_scale(ctx, y, 1048577.0f);                                              // 2^20 + 1
+    ggml_tensor * hi = ggml_sub(ctx, c, ggml_sub(ctx, c, y));
+    ggml_tensor * lo = ggml_scale_bias(ctx, ggml_scale_bias(ctx, y, 1.0f, 24576.0f), 1.0f, -24576.0f);
+    ggml_tensor * m  = ggml_step(ctx, ggml_scale_bias(ctx, ggml_abs(ctx, y), 1.0f, -1.0f / 64.0f)); // |y| > 2^-6
+    ggml_tensor * q  = ggml_add(ctx, ggml_mul(ctx, hi, m), ggml_mul(ctx, lo, ggml_scale_bias(ctx, m, -1.0f, 1.0f)));
+    q = ggml_clamp(ctx, q, -448.0f, 448.0f);
+
+    return ggml_reshape(ctx, ggml_mul(ctx, q, sig), x);
+}
+
 ggml_tensor * llama_model_mallard::graph::build_layer_attn_mla(
         llm_graph_input_attn_kv      * inp_attn,
         const llama_kv_cache_context * mctx_idx,
@@ -347,6 +394,9 @@ ggml_tensor * llama_model_mallard::graph::build_layer_attn_mla(
     ki = ggml_reshape_3d(ctx0, ki, d_idx, 1, n_tokens);
     ki = ggml_rope_ext(ctx0, ki, inp_pos, nullptr, r_idx, LLAMA_ROPE_TYPE_NEOX, n_ctx_orig, freq_base, freq_scale,
             ext_factor, attn_factor, beta_fast, beta_slow);
+    if (llama_mallard_ix_fp8emu()) {
+        ki = mallard_fp8emu(ctx0, ki);
+    }
     cb(ki, "indexer_k", il);
 
     ggml_build_forward_expand(gf, mctx_idx->cpy_k(ctx0, ki, k_idxs_idx, il));

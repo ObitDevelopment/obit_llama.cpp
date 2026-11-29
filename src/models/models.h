@@ -2343,6 +2343,9 @@ struct llama_model_qwen35 : public llama_model_base {
 
 // Obit Mallard: Qwen3.5 hybrid whose full-attention layers are MLA (per-layer latent rank, R4 rope keys)
 // read through a DSA lightning indexer. GDN layers, MLP and embeddings are Qwen3.5's.
+// LLAMA_MALLARD_IX_CACHE=fp8emu: indexer keys in FORMAT.md's FP8 E4M3 + fp16 scale, emulated and held in f32
+bool llama_mallard_ix_fp8emu();
+
 struct llama_model_mallard : public llama_model_qwen35 {
     llama_model_mallard(const struct llama_model_params & params) : llama_model_qwen35(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
