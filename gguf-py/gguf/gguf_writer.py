@@ -824,6 +824,15 @@ class GGUFWriter:
         key = Keys.Attention.Indexer.TYPES.format(arch=self.arch)
         self.add_array(key, value)
 
+    def add_indexer_rope_dimension_count(self, count: int) -> None:
+        self.add_uint32(Keys.Attention.Indexer.ROPE_DIMENSION_COUNT.format(arch=self.arch), count)
+
+    def add_indexer_head_weight(self, value: float) -> None:
+        self.add_float32(Keys.Attention.Indexer.HEAD_WEIGHT.format(arch=self.arch), value)
+
+    def add_rope_group_count(self, count: int) -> None:
+        self.add_uint32(Keys.Attention.ROPE_GROUP_COUNT.format(arch=self.arch), count)
+
     def add_max_alibi_bias(self, bias: float) -> None:
         self.add_float32(Keys.Attention.MAX_ALIBI_BIAS.format(arch=self.arch), bias)
 
@@ -977,8 +986,11 @@ class GGUFWriter:
     def add_q_lora_rank(self, length: int) -> None:
         self.add_uint32(Keys.Attention.Q_LORA_RANK.format(arch=self.arch), length)
 
-    def add_kv_lora_rank(self, length: int) -> None:
-        self.add_uint32(Keys.Attention.KV_LORA_RANK.format(arch=self.arch), length)
+    def add_kv_lora_rank(self, length: int | Sequence[int]) -> None:
+        if isinstance(length, int):
+            self.add_uint32(Keys.Attention.KV_LORA_RANK.format(arch=self.arch), length)
+        else:
+            self.add_array(Keys.Attention.KV_LORA_RANK.format(arch=self.arch), length)
 
     def add_decay_lora_rank(self, length: int) -> None:
         self.add_uint32(Keys.Attention.DECAY_LORA_RANK.format(arch=self.arch), length)

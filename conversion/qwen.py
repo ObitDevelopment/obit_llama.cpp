@@ -639,6 +639,82 @@ class Qwen3_5MoeTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
     model_arch = gguf.MODEL_ARCH.QWEN35MOE
 
 
+@ModelBase.register("MallardForCausalLM")
+class MallardModel(Qwen3_5TextModel):
+    """Obit Mallard: Qwen3.5 (dense) with its full-attention layers converted to an MLA latent cache (per-layer rank,
+    one rope key per kv group) read through a DSA top-k lightning indexer. The Gated-DeltaNet layers, FFNs, norms and
+    embeddings are Qwen3.5's and convert as such."""
+    model_arch = gguf.MODEL_ARCH.MALLARD
+    supports_mtp_export = False
+    no_mtp = True
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._kv_a_parts: dict[int, dict[str, Tensor]] = {}
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        hp = self.hparams
+        n_layer = hp["num_hidden_layers"]
+        interval = hp.get("full_attention_interval", 4)
+        full = [i for i, t in enumerate(hp["layer_types"]) if t == "full_attention"]
+        if full != [i for i in range(n_layer) if (i + 1) % interval == 0]:
+            raise ValueError(f"Mallard: full-attention layers {full} do not follow full_attention_interval {interval}")
+        ranks = {int(k): int(v) for k, v in hp["mla_kv_ranks"].items()}
+        if sorted(ranks) != full:
+            raise ValueError(f"Mallard: mla_kv_ranks layers {sorted(ranks)} != full-attention layers {full}")
+        if hp.get("mla_rope_mode", "r4") != "r4":
+            raise ValueError(f"Mallard: unsupported mla_rope_mode {hp['mla_rope_mode']!r}")
+        head_dim = hp.get("head_dim") or hp["hidden_size"] // hp["num_attention_heads"]
+        n_rot = int(head_dim * self.rope_parameters.get("partial_rotary_factor", 0.25))
+        if int(hp.get("mla_rope_dim", n_rot)) != n_rot:
+            raise ValueError(f"Mallard: mla_rope_dim {hp['mla_rope_dim']} != rope dims {n_rot}")
+
+        self.gguf_writer.add_kv_lora_rank([ranks.get(i, 0) for i in range(n_layer)])
+        self.gguf_writer.add_rope_group_count(hp["num_key_value_heads"])
+        self.gguf_writer.add_indexer_head_count(hp["index_n_heads"])
+        self.gguf_writer.add_indexer_key_length(hp["index_head_dim"])
+        self.gguf_writer.add_indexer_rope_dimension_count(hp["index_rope_dim"])
+        self.gguf_writer.add_indexer_head_weight(float(hp["index_head_weight"]))
+        self.gguf_writer.add_indexer_top_k(hp["index_topk"])
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        leaf = name.partition(".self_attn.")[2] if bid is not None else ""
+        T = gguf.MODEL_TENSOR
+
+        if leaf == "k_scale_proj.weight":
+            # the frozen dense k_proj: only its per-group RMS scalars are used
+            yield (self.format_tensor_name(T.ATTN_K, bid), data_torch)
+        elif leaf == "k_b_proj.weight":
+            # [G, nope, r] -> ggml {nope, r, G}: the absorbed read multiplies q^nope by W_uk^T
+            yield (self.format_tensor_name(T.ATTN_K_B, bid), data_torch.transpose(1, 2).contiguous())
+        elif leaf == "v_b_proj.weight":
+            # [G, hd, r] -> ggml {r, hd, G}
+            yield (self.format_tensor_name(T.ATTN_V_B, bid), data_torch)
+        elif leaf == "indexer.q_proj.weight":
+            yield (self.format_tensor_name(T.INDEXER_ATTN_Q_B, bid), data_torch)
+        elif leaf == "indexer.k_proj.weight":
+            yield (self.format_tensor_name(T.INDEXER_ATTN_K, bid), data_torch)
+        elif leaf in ("kv_a_proj.weight", "k_rope_proj.weight"):
+            # one projection for the cache row: [ W_dkv (r rows) | W_kr (G x rot rows) ]
+            assert bid is not None
+            parts = self._kv_a_parts.setdefault(bid, {})
+            parts[leaf] = data_torch
+            if len(parts) == 2:
+                del self._kv_a_parts[bid]
+                kr = parts["k_rope_proj.weight"]
+                kv_a = torch.cat([parts["kv_a_proj.weight"], kr.reshape(-1, kr.shape[-1])], dim=0)
+                yield (self.format_tensor_name(T.ATTN_KV_A_MQA, bid), kv_a)
+        else:
+            # q_proj / o_proj / q_norm / k_norm (1 + w) and every Qwen3.5 tensor
+            yield from super().modify_tensors(data_torch, name, bid)
+
+    def prepare_tensors(self):
+        super().prepare_tensors()
+        if self._kv_a_parts:
+            raise ValueError(f"Mallard: unpaired kv_a_proj / k_rope_proj in layers {sorted(self._kv_a_parts)}")
+
+
 @ModelBase.register("DFlashDraftModel", "DFlash2DraftModel")
 @ModelBase.example("z-lab/Qwen3.5-9B-DFlash")
 class DFlashModel(Qwen3Model):
