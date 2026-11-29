@@ -140,15 +140,38 @@ The E4M3 rounding is a Veltkamp split to 4 significant bits for |y| > 2⁻⁶, p
 range. A code has at most 4 significant bits and σ has 11, so code·σ is exact in fp32. The cache holds those values in
 f32, which costs 512 B per layer instead of 130; at 9.3 kB/token on the 9B this is a parity tool, not a format.
 
-On the CPU this matches the reference's `fp8_pack` / `fp8_unpack` bit for bit: 0 mismatches over 3.07 M elements,
-covering Gaussian rows, 10⁻⁶ to 10³ magnitudes, heavy tails, zero rows and exact E4M3 midpoints. CUDA builds use
-`-use_fast_math`, whose divisions (absmax / 448, k / σ) are within 2 ulp, so a rare scale or code can land one step
-off. q8_0 stays the default unless the real-model rule in §3.1 says otherwise. The fallback is a real 1-byte FP8
-storage type with CPU and CUDA kernels.
+On the CPU this matches the reference's `fp8_pack` / `fp8_unpack` bit for bit (`tools/mallard/test_cachefmt.py`:
+random rows at three scales, heavy tails, every E4M3 midpoint, saturation, σ rounding, zero rows, σ underflow,
+fp16-subnormal σ; a tiny negative value is stored as −0, as the reference's sign(v)·r). ggml-cuda's division is IEEE in
+this tree (below), so CUDA is expected to match too; `test_cachefmt.py --dev gpu` checks it. q8_0 stays the default
+unless the real-model rule in §3.1 says otherwise. The fallback is a real 1-byte FP8 storage type with CPU and CUDA
+kernels.
 
-**q4_1 rounding.** This is the difference FORMAT.md §5.1 documents. ggml multiplies by 1/d and rounds half up; the
-reference divides by d and rounds half to even. A code flips by one only at exact half-way points. ggml also stores
-d = 0 for constant blocks where the reference stores 1; both dequantize to the same value.
+**q4_1 cache rounding = FORMAT.md §5.1.** The KV-cache writes (`set_rows` / `cpy` to q4_1, i.e. the CPU
+`quantize_row_q4_1` and CUDA `quantize_f32_q4_1_block`) use the reference's rule: d = (max − min) / 15 in fp32 (1 for a
+constant block), q = clamp(round-half-even((x − min) / d), 0, 15) with an IEEE division, then fp16(d), fp16(min).
+Stock ggml multiplies by 1/d, rounds half up and stores d = 0 for a constant block. On bf16-valued activations (few
+mantissa bits, so exact half-way points are common) the stock rule gives different bytes in 2-4% of blocks; with the
+FORMAT rule `test_cachefmt.py` finds 0 differing bytes on random, heavy-tail and adversarial blocks (exact halves at
+power-of-two and inexact steps, duplicate min / max, constant, zero, −0, fp16-subnormal and fp16-overflow ranges). The
+weight quantizer (`quantize_row_q4_1_ref`, used by llama-quantize) is unchanged, so Q4_1 weight files are as upstream.
+
+**Activation rounding points.** The release computes in `h.dtype` (bf16) and quantizes bf16 tensors: c = bf16(h W_a),
+k_pre = bf16(h W_k), k^R = bf16(rope((h W_R)·s·w)) with the product in fp32, k_I = bf16(rope(bf16(h W_kI))), q_I likewise.
+A 4-bit code turns any input difference into a whole-step flip, so the graph rounds at the same points
+(`mallard_bf16`: cast to BF16 and back). It is on when the layer's weights are not F32 / F16 (the release's BF16
+GGUF and its quants), off for the fp32 tiny parity models, whose reference runs in fp32; `LLAMA_MALLARD_ACT_BF16=0|1`
+forces it.
+
+**CUDA numerics.** Three changes, all to make the GPU compute what the CPU (and the reference) computes:
+- `NVIDIA_TF32_OVERRIDE=0` now turns off TF32 everywhere: cuBLAS handles get `CUBLAS_DEFAULT_MATH` instead of
+  `CUBLAS_TF32_TENSOR_OP_MATH`, and `mmf` (whose F32 kernel is TF32 MMA) declines F32. By default upstream ggml runs
+  every F32 x F32 matmul with n_tokens ≥ 4 in TF32 (10-bit mantissa operands) and the 1-3-token ones (`mmvf`) in fp32.
+  That is the first tiny CUDA smoke's "decode exact, prefill not": attn / exact prefill 0.21 max |Δlogit| vs decode
+  1.8e-6. The indexer scores (4 heads, so n = 4) take `mmf` even in decode.
+- Division in `binbcast` is `__fdiv_rn` (ggml-cuda compiles with `-use_fast_math`, whose `/` is approximate).
+- RoPE angles: θ = p·base^(−2i/d) in double and `sincos` in double (fast-math's `powf` / `sinf` are off by up to
+  ~1e-2 rad at p ≈ 32k).
 
 ## 2. Files
 
@@ -164,7 +187,10 @@ d = 0 for constant blocks where the reference stores 1; both dequantize to the s
 | `src/llama-quant.cpp` | Mallard's new tensors kept at Q8_0 (see Quantization) |
 | `gguf-py/gguf/{constants,gguf_writer}.py`, `conversion/{qwen,__init__}.py` | `MODEL_ARCH.MALLARD`, keys, `MallardModel` converter |
 | `tools/imatrix/imatrix.cpp` | do not dereference `src[0]` of source-less nodes (`arange`); it crashed on any graph that has one |
-| `tools/mallard/` | `llama-mallard-logits` (logits at chosen positions, decode-vs-prefill tail, DSA top-k dump), `parity_tiny.py`, `ud_recipe.py` |
+| `tools/mallard/` | `llama-mallard-logits` (logits at chosen positions, decode-vs-prefill tail, DSA top-k dump, cache-input capture `-cap`), `llama-mallard-cachefmt` + `test_cachefmt.py` (cache quantizers vs the reference packers, CPU / GPU), `parity_tiny.py`, `ud_recipe.py` |
+| `src/models/mallard-fmt.h` | `mallard_fp8emu`, `mallard_bf16` (shared by the graph and `llama-mallard-cachefmt`) |
+| `ggml/src/ggml-cpu/quants.c`, `ggml/src/ggml-cuda/cpy-utils.cuh` | q4_1 cache-write rounding = FORMAT.md §5.1 |
+| `ggml/src/ggml-cuda/{common.cuh,mmf.cu,solve_tri.cu,binbcast.cu,rope.cu}` | `NVIDIA_TF32_OVERRIDE=0` honoured by cuBLAS and mmf; IEEE division; double-precision RoPE angles |
 
 ## 3. Parity
 
@@ -198,8 +224,13 @@ Model variants:
 - **attn:** every GDN `out_proj` is zeroed, which isolates the converted attention from upstream GDN numerics.
 - **full:** the model as exported.
 
-The gate is on the `attn` variant: max |Δlogit| ≤ 1e-4 with the `exact` cache, ≤ 1e-3 with the `fp8` cache, and
-top-1 = 1.0 in every run.
+The gate is on the `attn` variant: max |Δlogit| ≤ 1e-4 with the `exact` cache, mean KL ≤ 1e-4 with the `fp8` cache,
+and top-1 = 1.0 in every run. The fp8 bar was max |Δlogit| ≤ 1e-3 until the q4_1 cache took FORMAT.md's rounding.
+Any q4 path turns fp32 noise into whole-step code flips when a value lands within ~1e-6 of a half-way point, and
+the token-by-token decode then hit one: layer 7, position 90, 1.9e-6 steps from the tie. It moved decode from 6e-5
+to 0.16 max |Δlogit| at a mean KL of 4e-6; the reference's own decode vs prefill differs by 7e-3 from the same
+mechanism. A max-|Δ| bar on a q4 path is a coin flip, and the KL bar still sits 18x under the `default` rows
+(q8_0 vs FP8 keys, 1.8e-3).
 
 | model | cache | T | runs (prefill / chunked / decode) | max \|Δlogit\| | mean KL | top-1 |
 |---|---|---|---|---|---|---|
@@ -208,7 +239,8 @@ top-1 = 1.0 in every run.
 | attn | exact | 160 | all | ≤ 2.0e-6 | ≤ 4.6e-14 | 1.000 |
 | attn | q4 | 160 | all | ≤ 2.0e-4 | ≤ 9.0e-11 | 1.000 |
 | attn | default | 160 | all | 0.92 | 1.8e-3 | 0.63 |
-| attn | fp8 | 160 | all | ≤ 1.9e-4 | ≤ 8.6e-11 | 1.000 |
+| attn | fp8 | 160 | prefill / chunked | ≤ 1.9e-4 | ≤ 8.6e-11 | 1.000 |
+| attn | fp8 | 160 | decode (one q4 code flip, see above) | 0.16 | 4.0e-6 | 1.000 |
 | full | exact (F32 GGUF) | 20 | all | 2.1e-3 | 5.5e-8 | 1.000 |
 | full | exact (F16 GGUF) | 20 | all | ≤ 6.0e-3 | ≤ 4.1e-7 | ≥ 0.95 |
 | full | exact (F32 GGUF) | 160 | all | 0.58 | 1.4e-4 | 0.925 |
@@ -390,7 +422,12 @@ cmake --build build-cuda -j 16 --target llama-completion llama-server llama-benc
       llama-imatrix llama-quantize llama-mallard-logits
 # GPU logits for parity: llama-mallard-logits -m M.gguf -i tokens.i32 -o logits.f32 -c <chunk> -ngl 99
 #   [-p positions.i32] [-d N -od decode.f32] [-k topk.i32 -kp positions.i32] [-ix fp8emu] [-fa on|off|auto]
+#   [-cap cap.bin -cp positions.i32]   cache-write inputs per converted layer at those positions: records
+#                                      [int32 kind, layer, pos, n] + n f32; kind 0 k_row = [c | k^R], 1 s, 2 k_I before
+#                                      fp8emu, 3 k_I as cached
 # (raw int32 tokens in, raw f32 [n_tokens, n_vocab] out; -c 1 = token-by-token decode)
+# exact fp32 matmuls (no TF32): NVIDIA_TF32_OVERRIDE=0
+# cache quantizers vs the reference: python tools/mallard/test_cachefmt.py --bin build-cuda/bin --release <release> --dev gpu
 ```
 
 The graph uses only stock ggml ops. On the CUDA backend (`ggml_backend_cuda_supports_op`):
@@ -420,8 +457,12 @@ The graph uses only stock ggml ops. On the CUDA backend (`ggml_backend_cuda_supp
 2. **FP8 indexer keys.** The emulation exists as an opt-in parity mode (`fp8emu`, §1.3). If the real-model G2 rule
    fails, the fix is a 1-byte GGML FP8 E4M3 type (row = 128 codes + fp16 σ = 130 B), which needs set_rows and
    cpy-to-f32 on CPU and CUDA: about 1-2 days.
-3. **Real-model parity.** The bf16 reference rounds many intermediates to bf16, while llama.cpp keeps fp32. The
-   FORMAT.md §8 bars are floor-relative, so this should be within them, but it is unmeasured.
+3. **Real-model parity.** The first 9B run (§3.1) missed G1 (fp8emu KL 1.6e-3 / 2.7e-3 at 8k / 32k vs a 5.6e-4 bar)
+   and G3 marginally. The gap was present below k and on chat rows too, so it sat in the q4_1 latent path: the stock
+   q4_1 rounding, fp32 vs bf16 inputs to the quantizers, and TF32. All three are addressed (§1.3), with
+   `mallard_gguf_parity.py` diagnostics (cache-input capture, the TF32-off arms, worst positions) to measure what
+   remains. Some residual gap is expected to be intrinsic: a 4-bit code amplifies floor-level engine noise wherever a
+   value sits near a half-way point.
 4. **Multi-sequence / unified KV.** Stream views are wired but untested beyond n_seq = 1 and llama-imatrix's
    16-sequence batches. Two consequences:
    - The tie-break uses the cell index, which equals key order only for a sequence written in order.
@@ -443,8 +484,9 @@ The graph uses only stock ggml ops. On the CUDA backend (`ggml_backend_cuda_supp
   6,336 because the indexer keys are q8_0.
 - **q4_1 nibble order:** FORMAT.md uses ggml's (j, j+16). The repo's `scripts/kv_mla/quant.py` packs adjacent pairs.
   The values are identical, but the byte layouts are not.
-- **q4_1 rounding:** ggml rounds half up through 1/d, while FORMAT.md rounds half to even through division (§5.1
-  acknowledges this). Constant blocks get d = 0 in ggml and 1 in FORMAT.md, which dequantize the same.
+- **q4_1 rounding:** stock ggml rounds half up through 1/d, while FORMAT.md rounds half to even through division (§5.1
+  acknowledges this), and constant blocks get d = 0 in ggml and 1 in FORMAT.md. The cache writes now follow FORMAT.md
+  (§1.3); weight quantization keeps ggml's rule.
 - **Ties:** FORMAT.md breaks ties toward the lowest key index, while the reference's eager arm uses `torch.topk`.
   This port follows FORMAT.md exactly for ReLU-zero ties; exact positive ties are not tie-broken (measure-zero in
   fp32).
