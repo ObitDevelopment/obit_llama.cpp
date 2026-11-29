@@ -1,0 +1,499 @@
+#include "models.h"
+
+#include "llama-kv-cache.h"
+#include "llama-memory-hybrid-idx.h"
+
+#include <algorithm>
+#include <cmath>
+
+// Obit Mallard 1.0: Qwen3.5's hybrid with compressed full-attention layers.
+//
+// Per full-attention layer, with h the attn_norm output and G kv groups (H/G query heads each):
+//
+//   s_g      = rsqrt(mean((W_k,g h)^2) + eps)                    the k_norm scalar of the frozen dense k_proj (attn_k)
+//   w        = 1 + k_norm                                        [hd]        (attn_k_norm, 1 + w baked in)
+//   c        = W_dkv h                                           [r]         the latent, shared by K^nope and V
+//   k^R_g    = RoPE(s_g * w[:rot] * W_kr,g h)                    [G, rot]    one rope key per group (R4)
+//   K^nope_g = s_g * w[rot:] * W_uk,g c                          [nope]      (attn_k_b)
+//   V_g      = W_uv,g c                                          [hd]        (attn_v_b)
+//
+// The cache holds c and k^R (one q4_1 row per token), s (fp32) and the roped indexer key (8-bit). The read is the
+// absorbed one: per head h of group g,
+//
+//   q~_h     = W_uk,g^T (w[rot:] * q^nope_h)                     [r]
+//   score    = (s_g q~_h . c + q^R_h . k^R_g) / sqrt(hd)
+//   o_h      = W_uv,g (softmax(score + mask) . c)
+//
+// masked to the DSA indexer's top-k keys per query: I(t, s) = sum_j w_I ReLU(q_I,j(t) . k_I(s)), one key set shared
+// by all heads, ties at the k-th value broken toward the lowest key index; queries with t + 1 <= k (or any query when
+// n_kv <= k) read every causal key. FORMAT.md in the Mallard release is the authoritative description.
+
+void llama_model_mallard::load_arch_hparams(llama_model_loader & ml) {
+    llama_model_qwen35::load_arch_hparams(ml);
+
+    ml.get_key_or_arr(LLM_KV_ATTENTION_KV_LORA_RANK, hparams.n_lora_kv_arr, hparams.n_layer_all, true);
+
+    hparams.n_rope_groups = hparams.n_head_kv();
+    ml.get_key(LLM_KV_ATTENTION_ROPE_GROUP_COUNT, hparams.n_rope_groups, false);
+
+    ml.get_key(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, hparams.indexer_n_head);
+    ml.get_key(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, hparams.indexer_head_size);
+    ml.get_key(LLM_KV_ATTENTION_INDEXER_TOP_K,      hparams.indexer_top_k);
+
+    hparams.indexer_n_rot = hparams.n_rot();
+    ml.get_key(LLM_KV_ATTENTION_INDEXER_ROPE_DIMENSION_COUNT, hparams.indexer_n_rot, false);
+
+    // the constant indexer head weight: a positive common factor of every score, so top-k does not depend on it
+    float head_weight = 1.0f / std::max<uint32_t>(1, hparams.indexer_n_head);
+    ml.get_key(LLM_KV_ATTENTION_INDEXER_HEAD_WEIGHT, head_weight, false);
+    if (!(head_weight > 0.0f)) {
+        throw std::runtime_error("mallard: the indexer head weight must be positive");
+    }
+
+    if (hparams.n_rope_groups != hparams.n_head_kv()) {
+        throw std::runtime_error("mallard: only R4 rope keys (one per kv group) are supported");
+    }
+    if (hparams.indexer_n_rot > hparams.indexer_head_size || hparams.indexer_n_rot % 2 != 0) {
+        throw std::runtime_error("mallard: bad indexer rope dimension count");
+    }
+    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+        if (!hparams.is_recr(il) && hparams.n_lora_kv_arr[il] == 0) {
+            throw std::runtime_error(format("mallard: full-attention layer %u has no kv_lora_rank", il));
+        }
+    }
+    if (hparams.n_layer_nextn > 0) {
+        throw std::runtime_error("mallard: MTP layers are not supported");
+    }
+}
+
+void llama_model_mallard::load_arch_tensors(llama_model_loader & ml) {
+    LLAMA_LOAD_LOCALS;
+    GGML_UNUSED(ml);
+
+    const int64_t hd    = hparams.n_embd_head_k();
+    const int64_t G     = hparams.n_rope_groups;
+    const int64_t rot   = hparams.n_rot();
+    const int64_t nope  = hd - rot;
+    const int64_t n_idx = hparams.indexer_n_head;
+    const int64_t d_idx = hparams.indexer_head_size;
+
+    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, 0);
+
+    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), { n_embd }, 0);
+    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
+    if (output == NULL) {
+        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
+    }
+
+    const int64_t head_k_dim = hparams.ssm_d_state;
+    const int64_t head_v_dim = hparams.ssm_d_state;
+    const int64_t n_k_heads  = hparams.ssm_n_group;
+    const int64_t n_v_heads  = hparams.ssm_dt_rank;
+    const int64_t key_dim    = head_k_dim * n_k_heads;
+    const int64_t value_dim  = head_v_dim * n_v_heads;
+    const int64_t conv_dim   = key_dim * 2 + value_dim;
+
+    for (int il = 0; il < n_layer; ++il) {
+        auto & layer = layers[il];
+
+        layer.attn_norm      = create_tensor(tn(LLM_TENSOR_ATTN_NORM,      "weight", il), { n_embd }, 0);
+        layer.attn_post_norm = create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM, "weight", il), { n_embd }, 0);
+
+        if (!hparams.is_recr(il)) {
+            const int64_t r = hparams.n_lora_kv_arr[il];
+
+            // query + output gate, q_norm (1 + w baked in by the converter), output
+            layer.wq          = create_tensor(tn(LLM_TENSOR_ATTN_Q,      "weight", il), { n_embd, hd * n_head * 2 }, 0);
+            layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", il), { hd }, 0);
+            layer.wo          = create_tensor(tn(LLM_TENSOR_ATTN_OUT,    "weight", il), { hd * n_head, n_embd }, 0);
+
+            // frozen dense k_proj: only its per-group RMS scalars s_g are used; k_norm (1 + w baked in)
+            layer.wk          = create_tensor(tn(LLM_TENSOR_ATTN_K,      "weight", il), { n_embd, hd * G }, 0);
+            layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", il), { hd }, 0);
+
+            // [ W_dkv (r) | W_kr (G x rot) ]
+            layer.wkv_a_mqa   = create_tensor(tn(LLM_TENSOR_ATTN_KV_A_MQA, "weight", il), { n_embd, r + G * rot }, 0);
+            // W_uk per group {nope, r, G} (stored transposed), W_uv per group {r, hd, G}
+            layer.wk_b        = create_tensor(tn(LLM_TENSOR_ATTN_K_B, "weight", il), { nope, r, G }, 0);
+            layer.wv_b        = create_tensor(tn(LLM_TENSOR_ATTN_V_B, "weight", il), { r, hd, G }, 0);
+
+            // DSA lightning indexer (head weights are a constant unless a learned projection is shipped)
+            layer.indexer_attn_q_b = create_tensor(tn(LLM_TENSOR_INDEXER_ATTN_Q_B, "weight", il), { n_embd, n_idx * d_idx }, 0);
+            layer.indexer_attn_k   = create_tensor(tn(LLM_TENSOR_INDEXER_ATTN_K,   "weight", il), { n_embd, d_idx }, 0);
+            layer.indexer_proj     = create_tensor(tn(LLM_TENSOR_INDEXER_PROJ,     "weight", il), { n_embd, n_idx }, TENSOR_NOT_REQUIRED);
+        } else {
+            layer.wqkv           = create_tensor(tn(LLM_TENSOR_ATTN_QKV,       "weight", il), { n_embd, key_dim * 2 + value_dim }, 0);
+            layer.wqkv_gate      = create_tensor(tn(LLM_TENSOR_ATTN_GATE,      "weight", il), { n_embd, value_dim }, 0);
+            layer.ssm_conv1d     = create_tensor(tn(LLM_TENSOR_SSM_CONV1D,     "weight", il), { hparams.ssm_d_conv, conv_dim }, 0);
+            layer.ssm_dt         = create_tensor(tn(LLM_TENSOR_SSM_DT,         "bias",   il), { hparams.ssm_dt_rank }, 0);
+            layer.ssm_a          = create_tensor(tn(LLM_TENSOR_SSM_A_NOSCAN,             il), { hparams.ssm_dt_rank }, 0);
+            layer.ssm_beta       = create_tensor(tn(LLM_TENSOR_SSM_BETA,       "weight", il), { n_embd, n_v_heads }, 0);
+            layer.ssm_alpha      = create_tensor(tn(LLM_TENSOR_SSM_ALPHA,      "weight", il), { n_embd, n_v_heads }, 0);
+            layer.ssm_norm       = create_tensor(tn(LLM_TENSOR_SSM_NORM,       "weight", il), { head_v_dim }, 0);
+            layer.ssm_out        = create_tensor(tn(LLM_TENSOR_SSM_OUT,        "weight", il), { value_dim, n_embd }, 0);
+        }
+
+        layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", il), {n_embd,   n_ff}, 0);
+        layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", il), {  n_ff, n_embd}, 0);
+        layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", il), {n_embd,   n_ff}, 0);
+    }
+}
+
+std::unique_ptr<llm_graph_context> llama_model_mallard::build_arch_graph(const llm_graph_params & params) const {
+    return std::make_unique<graph>(*this, params);
+}
+
+namespace {
+
+// slot indices of the current ubatch in the indexer key cache (it mirrors the attention cache cell for cell)
+class llm_graph_input_mallard_idx : public llm_graph_input_i {
+public:
+    explicit llm_graph_input_mallard_idx(const llama_memory_hybrid_idx_context * mctx) : mctx(mctx) {}
+    virtual ~llm_graph_input_mallard_idx() = default;
+
+    void set_input(const llama_ubatch * ubatch) override {
+        mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx);
+        return mctx->get_idx() != nullptr && k_idxs->ne[0] == params.ubatch.n_tokens;
+    }
+
+    ggml_tensor * k_idxs = nullptr; // I64 [n_tokens]
+
+    const llama_memory_hybrid_idx_context * mctx;
+};
+
+} // namespace
+
+llama_model_mallard::graph::graph(const llama_model & model, const llm_graph_params & params) :
+    llama_model_qwen35::graph(model, params, nullptr) {
+    ggml_tensor * cur;
+    ggml_tensor * inpL;
+
+    inpL = build_inp_embd(model.tok_embd);
+    cb(inpL, "model.input_embed", -1);
+
+    auto * inp = build_inp_mem_hybrid();
+
+    // mallard always builds llama_memory_hybrid_idx (llama_model::create_memory)
+    const auto * mctx_hyb = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx);
+    const llama_kv_cache_context * mctx_idx = mctx_hyb->get_idx();
+    GGML_ASSERT(mctx_idx != nullptr);
+    GGML_ASSERT(mctx_idx->get_n_kv() == inp->mctx->get_attn()->get_n_kv() &&
+            "the indexer cache must track the attention cache cell for cell");
+
+    ggml_tensor * k_idxs_idx = nullptr;
+    {
+        auto inp_idx = std::make_unique<llm_graph_input_mallard_idx>(mctx_hyb);
+        inp_idx->k_idxs = mctx_idx->build_input_k_idxs(ctx0, ubatch);
+        k_idxs_idx = inp_idx->k_idxs;
+        res->add_input(std::move(inp_idx));
+    }
+
+    ggml_tensor * inp_pos     = build_inp_pos();
+    ggml_tensor * inp_out_ids = build_inp_out_ids();
+
+    for (int il = 0; il < n_layer; ++il) {
+        res->t_layer_inp[il] = inpL;
+
+        ggml_tensor * inpSA = inpL;
+
+        cur = build_norm(inpL, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
+        cb(cur, "attn_norm", il);
+
+        ggml_build_forward_expand(gf, cur);
+
+        if (hparams.is_recr(il)) {
+            cur = build_layer_attn_linear(inp->get_recr(), cur, il);
+        } else {
+            cur = build_layer_attn_mla(inp->get_attn(), mctx_idx, k_idxs_idx, cur, inp_pos, il);
+        }
+
+        if (il == n_layer - 1 && inp_out_ids) {
+            cur   = ggml_get_rows(ctx0, cur,   inp_out_ids);
+            inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
+        }
+
+        cur = ggml_add(ctx0, cur, inpSA);
+        cb(cur, "attn_residual", il);
+
+        ggml_tensor * ffn_residual = cur;
+
+        ggml_tensor * attn_post_norm = build_norm(cur, model.layers[il].attn_post_norm, nullptr, LLM_NORM_RMS, il);
+        cb(attn_post_norm, "attn_post_norm", il);
+
+        cur = build_layer_ffn(attn_post_norm, il);
+        cb(cur, "ffn_out", il);
+
+        cur = ggml_add(ctx0, cur, ffn_residual);
+        cb(cur, "post_ffn", il);
+
+        cur = build_cvec(cur, il);
+        cb(cur, "l_out", il);
+
+        inpL = cur;
+    }
+    cur = inpL;
+
+    cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+
+    cb(cur, "result_norm", -1);
+    res->t_embd = cur;
+
+    cur = build_lora_mm(model.output, cur, model.output_s);
+
+    cb(cur, "result_output", -1);
+    res->t_logits = cur;
+
+    ggml_build_forward_expand(gf, cur);
+}
+
+// dequantize / upcast a (possibly non-contiguous) cache view for an exact fp32 read
+static ggml_tensor * mallard_f32(ggml_context * ctx, ggml_tensor * t) {
+    if (t->type == GGML_TYPE_F32) {
+        return t;
+    }
+    return ggml_cast(ctx, t, GGML_TYPE_F32);
+}
+
+ggml_tensor * llama_model_mallard::graph::build_layer_attn_mla(
+        llm_graph_input_attn_kv      * inp_attn,
+        const llama_kv_cache_context * mctx_idx,
+        ggml_tensor                  * k_idxs_idx,
+        ggml_tensor                  * cur,
+        ggml_tensor                  * inp_pos,
+        int                            il) {
+    const auto & layer = model.layers[il];
+
+    const int64_t hd    = hparams.n_embd_head_k();
+    const int64_t H     = n_head;
+    const int64_t G     = hparams.n_rope_groups;
+    const int64_t rot   = n_rot;
+    const int64_t nope  = hd - rot;
+    const int64_t r     = hparams.n_lora_kv_arr[il];
+    const int64_t n_idx = hparams.indexer_n_head;
+    const int64_t d_idx = hparams.indexer_head_size;
+    const int64_t r_idx = hparams.indexer_n_rot;
+    const float   eps   = hparams.f_norm_rms_eps;
+
+    GGML_ASSERT(H % G == 0);
+    const int64_t rep = H / G;
+
+    const auto * mctx_attn = inp_attn->mctx;
+
+    // ---------------------------------------------------------------- query side (Qwen3.5's, verbatim)
+    ggml_tensor * Qcur_full = build_lora_mm(layer.wq, cur, layer.wq_s); // [2*hd*H, n_tokens]
+    cb(Qcur_full, "Qcur_full", il);
+
+    ggml_tensor * q = ggml_view_3d(ctx0, Qcur_full, hd, H, n_tokens,
+            ggml_element_size(Qcur_full) * hd * 2,
+            ggml_element_size(Qcur_full) * hd * 2 * H, 0);
+    q = build_norm(q, layer.attn_q_norm, nullptr, LLM_NORM_RMS, il);
+    cb(q, "Qcur_normed", il);
+
+    ggml_tensor * gate = ggml_view_3d(ctx0, Qcur_full, hd, H, n_tokens,
+            ggml_element_size(Qcur_full) * hd * 2,
+            ggml_element_size(Qcur_full) * hd * 2 * H,
+            ggml_element_size(Qcur_full) * hd);
+    gate = ggml_cont_2d(ctx0, gate, hd * H, n_tokens);
+    cb(gate, "gate_reshaped", il);
+
+    // partial RoPE on the first rot dims (HF rotate_half = NEOX)
+    q = ggml_rope_ext(ctx0, q, inp_pos, nullptr, rot, LLAMA_ROPE_TYPE_NEOX, n_ctx_orig, freq_base, freq_scale,
+            ext_factor, attn_factor, beta_fast, beta_slow);
+    cb(q, "Qcur", il); // [hd, H, n_tokens], contiguous
+
+    // ---------------------------------------------------------------- key side: what this ubatch writes
+    ggml_tensor * kva = build_lora_mm(layer.wkv_a_mqa, cur); // [r + G*rot, n_tokens]
+    cb(kva, "kv_a", il);
+
+    ggml_tensor * c_cur = ggml_view_2d(ctx0, kva, r, n_tokens, kva->nb[1], 0);
+    ggml_tensor * kr    = ggml_view_3d(ctx0, kva, rot, G, n_tokens,
+            ggml_row_size(kva->type, rot), kva->nb[1], ggml_row_size(kva->type, r));
+
+    // s_g = rsqrt(mean((W_k,g h)^2) + eps) from the frozen dense k_proj
+    ggml_tensor * kd = build_lora_mm(layer.wk, cur, layer.wk_s);
+    kd = ggml_reshape_3d(ctx0, kd, hd, G, n_tokens);
+    ggml_tensor * s_cur = ggml_mean(ctx0, ggml_sqr(ctx0, kd));                  // [1, G, n_tokens]
+    s_cur = ggml_exp(ctx0, ggml_scale(ctx0, ggml_log(ctx0, ggml_scale_bias(ctx0, s_cur, 1.0f, eps)), -0.5f));
+    cb(s_cur, "k_norm_scale", il);
+
+    ggml_tensor * kn_rope = ggml_view_1d(ctx0, layer.attn_k_norm, rot,  0);
+    ggml_tensor * kn_nope = ggml_view_1d(ctx0, layer.attn_k_norm, nope, ggml_row_size(layer.attn_k_norm->type, rot));
+
+    kr = ggml_mul(ctx0, ggml_mul(ctx0, kr, kn_rope), s_cur);                    // [rot, G, n_tokens]
+    kr = ggml_rope_ext(ctx0, kr, inp_pos, nullptr, rot, LLAMA_ROPE_TYPE_NEOX, n_ctx_orig, freq_base, freq_scale,
+            ext_factor, attn_factor, beta_fast, beta_slow);
+    cb(kr, "k_rope", il);
+
+    // cache row: [ c | k^R ]
+    ggml_tensor * k_row = ggml_concat(ctx0, ggml_cont(ctx0, c_cur), ggml_reshape_2d(ctx0, kr, rot * G, n_tokens), 0);
+    k_row = ggml_reshape_3d(ctx0, k_row, r + rot * G, 1, n_tokens);
+    cb(k_row, "k_row", il);
+
+    ggml_build_forward_expand(gf, mctx_attn->cpy_k(ctx0, k_row, inp_attn->get_k_idxs(), il));
+    ggml_build_forward_expand(gf, mctx_attn->cpy_v(ctx0, ggml_reshape_3d(ctx0, s_cur, G, 1, n_tokens), inp_attn->get_v_idxs(), il));
+
+    // ---------------------------------------------------------------- the lightning indexer: write its key
+    ggml_tensor * qi = build_lora_mm(layer.indexer_attn_q_b, cur);
+    qi = ggml_reshape_3d(ctx0, qi, d_idx, n_idx, n_tokens);
+    qi = ggml_rope_ext(ctx0, qi, inp_pos, nullptr, r_idx, LLAMA_ROPE_TYPE_NEOX, n_ctx_orig, freq_base, freq_scale,
+            ext_factor, attn_factor, beta_fast, beta_slow);
+    cb(qi, "indexer_q", il);
+
+    ggml_tensor * ki = build_lora_mm(layer.indexer_attn_k, cur);
+    ki = ggml_reshape_3d(ctx0, ki, d_idx, 1, n_tokens);
+    ki = ggml_rope_ext(ctx0, ki, inp_pos, nullptr, r_idx, LLAMA_ROPE_TYPE_NEOX, n_ctx_orig, freq_base, freq_scale,
+            ext_factor, attn_factor, beta_fast, beta_slow);
+    cb(ki, "indexer_k", il);
+
+    ggml_build_forward_expand(gf, mctx_idx->cpy_k(ctx0, ki, k_idxs_idx, il));
+
+    // ---------------------------------------------------------------- read the cache
+    ggml_tensor * k_all = mctx_attn->get_k(ctx0, il); // [r + G*rot, 1, n_kv, ns]
+    ggml_tensor * s_all = mctx_attn->get_v(ctx0, il); // [G, 1, n_kv, ns]
+
+    const int64_t n_kv = k_all->ne[2];
+    const int64_t ns   = k_all->ne[3];
+
+    GGML_ASSERT(n_tokens % ns == 0);
+    const int64_t n_tps = n_tokens / ns;
+
+    ggml_tensor * kq_mask = inp_attn->get_kq_mask(); // [n_kv, n_tps, 1, ns]
+    if (kq_mask->type != GGML_TYPE_F32) {
+        kq_mask = ggml_cast(ctx0, kq_mask, GGML_TYPE_F32);
+    }
+
+    // latent [r, n_kv, 1, ns] and rope keys [rot, n_kv, G, ns]: views into the packed rows
+    ggml_tensor * c_all = ggml_view_4d(ctx0, k_all, r, n_kv, 1, ns,
+            k_all->nb[2], k_all->nb[3], k_all->nb[3], 0);
+    ggml_tensor * kr_all = ggml_view_4d(ctx0, k_all, rot, n_kv, G, ns,
+            k_all->nb[2], ggml_row_size(k_all->type, rot), k_all->nb[3], ggml_row_size(k_all->type, r));
+
+    c_all  = mallard_f32(ctx0, c_all);
+    kr_all = mallard_f32(ctx0, kr_all);
+    cb(c_all,  "latent_f32", il);
+
+    // ---------------------------------------------------------------- top-k selection
+    // with n_kv <= top_k every query reads every causal key: the mask is the causal one
+    ggml_tensor * kq_mask_sel = kq_mask;
+
+    if (n_kv > (int64_t) hparams.indexer_top_k) {
+        ggml_tensor * ki_all = mctx_idx->get_k(ctx0, il); // [d_idx, 1, n_kv, ns]
+        ki_all = ggml_view_4d(ctx0, ki_all, d_idx, n_kv, 1, ns, ki_all->nb[2], ki_all->nb[3], ki_all->nb[3], 0);
+        ki_all = mallard_f32(ctx0, ki_all);
+
+        // [d_idx, n_idx, n_tps, ns]
+        ggml_tensor * qi4 = ggml_view_4d(ctx0, qi, d_idx, n_idx, n_tps, ns, qi->nb[1], qi->nb[2], qi->nb[2]*n_tps, 0);
+
+        ggml_tensor * isc = ggml_mul_mat(ctx0, ki_all, qi4); // [n_kv, n_idx, n_tps, ns]
+        ggml_mul_mat_set_prec(isc, GGML_PREC_F32);
+        isc = ggml_relu(ctx0, isc);
+
+        if (layer.indexer_proj) {
+            ggml_tensor * wi = build_lora_mm(layer.indexer_proj, cur); // [n_idx, n_tokens]
+            wi = ggml_reshape_4d(ctx0, wi, 1, n_idx, n_tps, ns);
+            cb(wi, "indexer_weights", il);
+            isc = ggml_mul(ctx0, isc, wi);
+        }
+
+        // sum over the indexer heads
+        ggml_tensor * score = nullptr;
+        for (int64_t j = 0; j < n_idx; ++j) {
+            ggml_tensor * sj = ggml_view_4d(ctx0, isc, n_kv, 1, n_tps, ns, isc->nb[1], isc->nb[2], isc->nb[3], j*isc->nb[1]);
+            score = score ? ggml_add(ctx0, score, sj) : sj;
+        }
+        score = ggml_reshape_4d(ctx0, ggml_cont(ctx0, score), n_kv, n_tps, 1, ns);
+
+        // ties at the k-th value go to the lowest key index. With non-negative head weights every score is >= 0 and
+        // exact ties are the ReLU zeros: score 0 at key cell i becomes -(i + 1), below every positive score and
+        // ordered by index. (Cell index = key index for a sequence written in order.)
+        if (!layer.indexer_proj) {
+            ggml_tensor * idx1 = ggml_arange(ctx0, 1.0f, (float) n_kv + 1.0f, 1.0f);        // [n_kv]
+            ggml_tensor * zero = ggml_scale_bias(ctx0, ggml_step(ctx0, score), -1.0f, 1.0f); // 1 where score == 0
+            score = ggml_sub(ctx0, score, ggml_mul(ctx0, zero, idx1));
+        }
+        score = ggml_add(ctx0, score, kq_mask);
+        cb(score, "indexer_score", il);
+
+        const int64_t n_top_k = hparams.indexer_top_k;
+        ggml_tensor * top_k = ggml_cont(ctx0, ggml_top_k(ctx0, score, n_top_k)); // [n_top_k, n_tps, 1, ns]
+        cb(top_k, "top_k", il);
+
+        // unmask the selected keys (as llm_graph_context::build_attn for DSA), then re-apply the causal mask
+        ggml_tensor * mask_all = ggml_fill(ctx0, kq_mask, -INFINITY);
+        mask_all = ggml_view_4d(ctx0, mask_all, 1, mask_all->ne[0], mask_all->ne[1], mask_all->ne[3],
+                mask_all->nb[0], mask_all->nb[1], mask_all->nb[2], 0);
+
+        ggml_tensor * top_k_3d = ggml_view_4d(ctx0, top_k, top_k->ne[0], top_k->ne[1], top_k->ne[3], 1,
+                top_k->nb[1], top_k->nb[2], top_k->ne[3]*top_k->nb[3], 0);
+
+        ggml_tensor * zeros = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, 1, top_k_3d->ne[0], top_k_3d->ne[1], top_k_3d->ne[2]);
+        zeros = ggml_fill(ctx0, zeros, 0.0f);
+
+        ggml_tensor * sel = ggml_set_rows(ctx0, mask_all, zeros, top_k_3d);
+        sel = ggml_view_4d(ctx0, sel, sel->ne[1], sel->ne[2], 1, sel->ne[3], sel->nb[2], sel->nb[3], sel->nb[3], 0);
+
+        kq_mask_sel = ggml_add(ctx0, sel, kq_mask);
+        cb(kq_mask_sel, "kq_mask_top_k", il);
+    }
+
+    // ---------------------------------------------------------------- absorbed latent attention
+    // q^nope_h -> latent: q~ = W_uk,g^T q^nope   [r, n_tps, H, ns] (group g = h / rep: mul_mat broadcast)
+    ggml_tensor * q_nope = ggml_view_3d(ctx0, q, nope, H, n_tokens, q->nb[1], q->nb[2], ggml_row_size(q->type, rot));
+    q_nope = ggml_mul(ctx0, q_nope, kn_nope);                                      // w[rot:] * q^nope
+    q_nope = ggml_reshape_4d(ctx0, q_nope, nope, H, n_tps, ns);
+    q_nope = ggml_permute(ctx0, q_nope, 0, 2, 1, 3); // [nope, n_tps, H, ns]
+    ggml_tensor * q_lat = ggml_mul_mat(ctx0, layer.wk_b, q_nope);
+    cb(q_lat, "q_lat", il);
+
+    ggml_tensor * q_rope = ggml_view_4d(ctx0, q, rot, H, n_tps, ns, q->nb[1], q->nb[2], q->nb[2]*n_tps, 0);
+    q_rope = ggml_permute(ctx0, q_rope, 0, 2, 1, 3); // [rot, n_tps, H, ns]
+
+    // nope scores, scaled by the key's s_g
+    ggml_tensor * kq = ggml_mul_mat(ctx0, c_all, q_lat); // [n_kv, n_tps, H, ns]
+    ggml_mul_mat_set_prec(kq, GGML_PREC_F32);
+
+    {
+        // s_h [n_kv, 1, H, ns] with s_h[., h] = s[g(h)]
+        ggml_tensor * sf = mallard_f32(ctx0, s_all);                      // [G, 1, n_kv, ns]
+        sf = ggml_reshape_4d(ctx0, ggml_cont(ctx0, sf), 1, G, n_kv, ns);
+        sf = ggml_repeat_4d(ctx0, sf, rep, G, n_kv, ns);                  // [rep, G, n_kv, ns]: index g*rep + j = h
+        sf = ggml_reshape_3d(ctx0, sf, H, n_kv, ns);
+        sf = ggml_cont(ctx0, ggml_transpose(ctx0, sf));                   // [n_kv, H, ns]
+        sf = ggml_reshape_4d(ctx0, sf, n_kv, 1, H, ns);
+        kq = ggml_mul(ctx0, kq, sf);
+    }
+
+    ggml_tensor * kq_rope = ggml_mul_mat(ctx0, kr_all, q_rope); // [n_kv, n_tps, H, ns]
+    ggml_mul_mat_set_prec(kq_rope, GGML_PREC_F32);
+
+    kq = ggml_add(ctx0, kq, kq_rope);
+    cb(kq, "kq", il);
+
+    const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(hd)) : hparams.f_attention_scale;
+
+    kq = ggml_soft_max_ext(ctx0, kq, kq_mask_sel, kq_scale, 0.0f);
+    cb(kq, "kq_soft_max", il);
+
+    // softmax . c  ->  [r, n_tps, H, ns]
+    ggml_tensor * c_t = ggml_cont(ctx0, ggml_transpose(ctx0, c_all)); // [n_kv, r, 1, ns]
+    ggml_tensor * o_lat = ggml_mul_mat(ctx0, c_t, kq);
+    cb(o_lat, "o_lat", il);
+
+    // W_uv,g o_lat -> [hd, n_tps, H, ns]
+    ggml_tensor * o = ggml_mul_mat(ctx0, layer.wv_b, o_lat);
+    o = ggml_permute(ctx0, o, 0, 2, 1, 3);                    // [hd, H, n_tps, ns]
+    o = ggml_cont_2d(ctx0, o, hd * H, n_tokens);
+    cb(o, "attn_pregate", il);
+
+    o = ggml_mul(ctx0, o, ggml_sigmoid(ctx0, gate));
+    cb(o, "attn_gated", il);
+
+    o = build_lora_mm(layer.wo, o, layer.wo_s);
+    cb(o, "attn_output", il);
+
+    return o;
+}

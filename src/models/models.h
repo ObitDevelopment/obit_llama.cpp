@@ -2299,7 +2299,10 @@ struct llama_model_qwen35 : public llama_model_base {
 
     struct graph : public llm_build_delta_net_base {
         graph(const llama_model & model, const llm_graph_params & params);
-    private:
+    protected:
+        // shares the GDN / FFN builders with derived graphs (Mallard) without building the Qwen3.5 trunk
+        graph(const llama_model & model, const llm_graph_params & params, std::nullptr_t);
+
         ggml_tensor * build_layer_attn(
         llm_graph_input_attn_kv * inp_attn,
                     ggml_tensor * cur,
@@ -2332,6 +2335,29 @@ struct llama_model_qwen35 : public llama_model_base {
 
     struct graph_mtp : public llm_graph_context {
         graph_mtp(const llama_model & model, const llm_graph_params & params);
+    };
+
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
+
+
+// Obit Mallard: Qwen3.5 hybrid whose full-attention layers are MLA (per-layer latent rank, R4 rope keys)
+// read through a DSA lightning indexer. GDN layers, MLP and embeddings are Qwen3.5's.
+struct llama_model_mallard : public llama_model_qwen35 {
+    llama_model_mallard(const struct llama_model_params & params) : llama_model_qwen35(params) {}
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+
+    struct graph : public llama_model_qwen35::graph {
+        graph(const llama_model & model, const llm_graph_params & params);
+    private:
+        ggml_tensor * build_layer_attn_mla(
+        llm_graph_input_attn_kv * inp_attn,
+   const llama_kv_cache_context * mctx_idx,
+                    ggml_tensor * k_idxs_idx,
+                    ggml_tensor * cur,
+                    ggml_tensor * inp_pos,
+                            int   il);
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;

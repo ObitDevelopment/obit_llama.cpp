@@ -280,6 +280,17 @@ struct llama_hparams {
     uint32_t indexer_block_size  = 0;
     uint32_t indexer_local_blocks = 0;
 
+    // Mallard: MLA latent with a per-layer rank, R4 rope keys (one per kv group) and a DSA indexer
+    std::array<uint32_t, LLAMA_MAX_LAYERS> n_lora_kv_arr = {}; // per-layer latent rank, 0 = layer has no latent
+    uint32_t n_rope_groups = 0;                                  // rope keys cached per token
+    uint32_t indexer_n_rot = 0;                                  // RoPE dims of the indexer q/k (0 = n_rot)
+
+    // per-layer K/V head size override, 0 = n_embd_head_{k,v}_{full,swa}
+    // only set on cache-private hparams copies that pack non-standard rows (Mallard)
+    std::array<uint32_t, LLAMA_MAX_LAYERS> n_embd_head_k_l_impl = {};
+    std::array<uint32_t, LLAMA_MAX_LAYERS> n_embd_head_v_l_impl = {};
+    bool no_v_cache = false; // cache-private copies: K-only cache without the MLA head-size convention
+
     // Indexer is "full" (1) or "shared" (0)
     // Shared indexers reuse top-k from previous full layer
     std::array<uint32_t, LLAMA_MAX_LAYERS> is_indexer_full_impl;

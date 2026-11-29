@@ -39,7 +39,9 @@ public:
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn = nullptr,
-    const layer_filter_cb & filter_recr = nullptr);
+    const layer_filter_cb & filter_recr = nullptr,
+                            /* hparams of the attention cache, nullptr = the model's */
+    const llama_hparams   * hparams_attn = nullptr);
 
     ~llama_memory_hybrid() = default;
 
@@ -85,6 +87,10 @@ public:
 
 private:
     const llama_hparams & hparams;
+
+    // the attention cache keeps a reference to its hparams, so a private copy (Mallard packs its own rows) lives here
+    // declared before mem_attn so that it is constructed first
+    const std::unique_ptr<llama_hparams> hparams_attn_own;
 
     const std::unique_ptr<llama_kv_cache> mem_attn;
     const std::unique_ptr<llama_memory_recurrent> mem_recr;

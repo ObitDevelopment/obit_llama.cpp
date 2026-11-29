@@ -228,7 +228,7 @@ llama_kv_cache::llama_kv_cache(
         }
 
         const bool has_k = true;
-        const bool has_v = !is_mla;
+        const bool has_v = !is_mla && !hparams.no_v_cache;
 
         ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
         ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
@@ -318,7 +318,11 @@ llama_kv_cache::llama_kv_cache(
             LLAMA_LOG_WARN("%s: attention rotation force disabled (LLAMA_ATTN_ROT_DISABLE)\n", __func__);
         }
 
+        // Mallard's cached rows are not attention heads (latent | rope keys, and the raw indexer keys): never rotate
+        const bool rot_allowed = model.arch != LLM_ARCH_MALLARD;
+
         attn_rot_k =
+            rot_allowed &&
             !attn_rot_disable &&
             n_embd_head_k_all > 0 &&
             ggml_is_quantized(type_k) &&
@@ -332,6 +336,7 @@ llama_kv_cache::llama_kv_cache(
         }
 
         attn_rot_v =
+            rot_allowed &&
             !attn_rot_disable &&
             n_embd_head_v_all > 0 &&
             ggml_is_quantized(type_v) &&
@@ -1190,6 +1195,10 @@ bool llama_kv_cache::get_can_shift() const {
     if (model.arch == LLM_ARCH_STEP35) {
         return false;
     }
+    // Mallard packs [latent | rope keys] into one quantized row; the generic K-shift cannot rotate it
+    if (model.arch == LLM_ARCH_MALLARD) {
+        return false;
+    }
     if (hparams.n_pos_per_embd() > 1) {
         return false;
     }
@@ -1221,7 +1230,7 @@ ggml_type llama_kv_cache::type_k() const {
 }
 
 ggml_type llama_kv_cache::type_v() const {
-    return layers[0].v->type;
+    return layers[0].v ? layers[0].v->type : layers[0].k->type;
 }
 
 std::vector<uint32_t> llama_kv_cache::get_layer_ids() const {

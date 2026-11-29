@@ -139,6 +139,9 @@ uint32_t llama_hparams::n_embd_out() const {
 
 uint32_t llama_hparams::n_embd_head_k(uint32_t il) const {
     if (il < n_layer_all) {
+        if (n_embd_head_k_l_impl[il] != 0) {
+            return n_embd_head_k_l_impl[il];
+        }
         return is_swa(il) ? n_embd_head_k_swa : n_embd_head_k_full;
     }
 
@@ -147,6 +150,9 @@ uint32_t llama_hparams::n_embd_head_k(uint32_t il) const {
 
 uint32_t llama_hparams::n_embd_head_v(uint32_t il) const {
     if (il < n_layer_all) {
+        if (n_embd_head_v_l_impl[il] != 0) {
+            return n_embd_head_v_l_impl[il];
+        }
         return is_swa(il) ? n_embd_head_v_swa : n_embd_head_v_full;
     }
 
