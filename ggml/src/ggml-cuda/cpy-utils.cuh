@@ -43,31 +43,32 @@ static __device__ void quantize_f32_q4_0_block(const float * __restrict__ x, blo
     }
 }
 
+// KV-cache q4_1 writes (set_rows / cpy): the Obit Mallard cache format's rounding, as the CPU quantize_row_q4_1:
+// d = 1 for a constant block, q = rne((x - min) / d) with an IEEE division (__fdiv_rn: exact under -use_fast_math).
 static __device__ void quantize_f32_q4_1_block(const float * __restrict__ x, block_q4_1 * __restrict__ y) {
-    float vmin = FLT_MAX;
-    float vmax = -FLT_MAX;
+    float vmin = x[0];
+    float vmax = x[0];
 
-    for (int j = 0; j < QK4_1; ++j) {
+    for (int j = 1; j < QK4_1; ++j) {
         const float v = x[j];
         if (v < vmin) vmin = v;
         if (v > vmax) vmax = v;
     }
 
-    const float d  = (vmax - vmin) / ((1 << 4) - 1);
-    const float id = d ? 1.0f/d : 0.0f;
+    float d = __fdiv_rn(__fsub_rn(vmax, vmin), 15.0f);
+    if (d == 0.0f) {
+        d = 1.0f;
+    }
 
-    y->dm.x = d;
-    y->dm.y = vmin;
+    y->dm.x = __float2half_rn(d);
+    y->dm.y = __float2half_rn(vmin);
 
     for (int j = 0; j < QK4_1/2; ++j) {
-        const float x0 = (x[0       + j] - vmin)*id;
-        const float x1 = (x[QK4_1/2 + j] - vmin)*id;
+        const float x0 = fminf(fmaxf(rintf(__fdiv_rn(__fsub_rn(x[0       + j], vmin), d)), 0.0f), 15.0f);
+        const float x1 = fminf(fmaxf(rintf(__fdiv_rn(__fsub_rn(x[QK4_1/2 + j], vmin), d)), 0.0f), 15.0f);
 
-        const uint8_t xi0 = min(15, (int8_t)(x0 + 0.5f));
-        const uint8_t xi1 = min(15, (int8_t)(x1 + 0.5f));
-
-        y->qs[j]  = xi0;
-        y->qs[j] |= xi1 << 4;
+        y->qs[j]  = (uint8_t) x0;
+        y->qs[j] |= ((uint8_t) x1) << 4;
     }
 }
 

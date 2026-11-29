@@ -8,6 +8,7 @@
 
 #include "arch-fallback.h"
 
+#include <math.h>
 #include <string.h>
 #include <assert.h>
 #include <float.h>
@@ -34,8 +35,42 @@ void quantize_row_q4_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, in
     quantize_row_q4_0_ref(x, y, k);
 }
 
-void quantize_row_q4_1(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
-    quantize_row_q4_1_ref(x, y, k);
+// the q4_1 runtime quantizer (KV-cache writes: set_rows / cpy to q4_1; weights go through quantize_row_q4_1_ref):
+// the Obit Mallard cache format's rounding (release/mallard FORMAT.md section 5.1, modeling_mallard.q4_pack), so the
+// cache bytes match the reference byte for byte. Same block layout as the ref; it differs only in d = 1 for a
+// constant block (dequantises to the same values), q = (x - min) / d as an IEEE division (not * 1/d) and
+// round-half-to-even (not + 0.5 truncation), which change a code only at exact half-way points.
+void quantize_row_q4_1(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
+    const int qk = QK4_1;
+    assert(k % qk == 0);
+    block_q4_1 * GGML_RESTRICT y = (block_q4_1 *) vy;
+    const int nb = k / qk;
+
+    for (int i = 0; i < nb; i++) {
+        const float * xb = x + i*qk;
+        float min = xb[0];
+        float max = xb[0];
+        for (int j = 1; j < qk; j++) {
+            if (xb[j] < min) min = xb[j];
+            if (xb[j] > max) max = xb[j];
+        }
+        float d = (max - min) / 15.0f;
+        if (d == 0.0f) {
+            d = 1.0f;
+        }
+        y[i].d = GGML_CPU_FP32_TO_FP16(d);
+        y[i].m = GGML_CPU_FP32_TO_FP16(min);
+
+        uint8_t q[QK4_1];
+        for (int j = 0; j < qk; j++) {
+            float v = rintf((xb[j] - min) / d); // default rounding mode: to nearest, ties to even
+            v = v < 0.0f ? 0.0f : (v > 15.0f ? 15.0f : v);
+            q[j] = (uint8_t) v;
+        }
+        for (int j = 0; j < qk/2; ++j) {
+            y[i].qs[j] = q[j] | (q[j + qk/2] << 4);
+        }
+    }
 }
 
 void quantize_row_q5_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
