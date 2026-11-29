@@ -194,7 +194,11 @@ def main():
     ap.add_argument("--ngl", type=int, default=0, help="llama.cpp GPU layers (a CUDA build: 99)")
     ap.add_argument("--vocab", type=int, default=248320, help="tiny model vocab (the tokenizer's: Qwen3.5 248320)")
     ap.add_argument("--json", default=None)
+    ap.add_argument("--block-fla", action="store_true",
+                    help="hide flash-linear-attention (its Triton GDN kernels fail on CPU tensors; FORMAT.md section 6)")
     a = ap.parse_args()
+    if a.block_fla:
+        sys.modules["fla"] = None      # importlib.util.find_spec("fla") -> None: transformers takes the torch GDN path
     if not a.release:
         ap.error("--release (or MALLARD_RELEASE) is required")
     os.makedirs(a.work, exist_ok=True)
