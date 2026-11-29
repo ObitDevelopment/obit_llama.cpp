@@ -17,12 +17,18 @@ if(DEFINED LLAMA_WEBUI_HF_BUCKET)
     message(DEPRECATION "LLAMA_WEBUI_HF_BUCKET is deprecated, use LLAMA_UI_HF_BUCKET instead")
 endif()
 
-# Resolve HF asset version: explicit env var > derived from build number > unset
+# Resolve HF asset version: explicit env var > the upstream base's build > unset
+# obit_llama.cpp: this fork's commit count is not an upstream build number (b<count> is either missing from the bucket,
+# which falls back to "latest", or another release's UI), and the embed step needs the asset layout of the upstream
+# llama.cpp commit the fork is based on (4d91760 = b10818). Update LLAMA_UI_BASE_BUILD when rebasing.
+set(LLAMA_UI_BASE_BUILD "b10818" CACHE STRING "upstream llama.cpp build whose prebuilt UI assets match this tree")
 if(DEFINED ENV{HF_WEBUI_VERSION})
     set(HF_UI_VERSION "$ENV{HF_WEBUI_VERSION}")
     message(DEPRECATION "HF_WEBUI_VERSION env var is deprecated, use HF_UI_VERSION instead")
 elseif(DEFINED ENV{HF_UI_VERSION})
     set(HF_UI_VERSION "$ENV{HF_UI_VERSION}")
+elseif(NOT "${LLAMA_UI_BASE_BUILD}" STREQUAL "")
+    set(HF_UI_VERSION "${LLAMA_UI_BASE_BUILD}")
 elseif(DEFINED LLAMA_BUILD_NUMBER)
     set(HF_UI_VERSION "b${LLAMA_BUILD_NUMBER}")
 else()
