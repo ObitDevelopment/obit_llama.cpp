@@ -224,8 +224,10 @@ Model variants:
 - **attn:** every GDN `out_proj` is zeroed, which isolates the converted attention from upstream GDN numerics.
 - **full:** the model as exported.
 
-The gate is on the `attn` variant: max |Δlogit| ≤ 1e-4 with the `exact` cache, mean KL ≤ 1e-4 with the `fp8` cache,
-and top-1 = 1.0 in every run. The fp8 bar was max |Δlogit| ≤ 1e-3 until the q4_1 cache took FORMAT.md's rounding.
+The gate is on the `attn` variant: max |Δlogit| ≤ 1e-4 and top-1 = 1.0 with the `exact` cache, mean KL ≤ 1e-4 with
+the `fp8` cache. The fp8 top-1 term was dropped after the first H100 run of this tree: the reference against itself,
+with 1e-5 relative noise on its MLP outputs, gives top-1 0.96-0.99 at max |Δ| 0.18-0.39 and KL 1.6-5e-5. The CUDA run
+was 0.956, 0.127 and 1.5e-5. The fp8 bar was max |Δlogit| ≤ 1e-3 until the q4_1 cache took FORMAT.md's rounding.
 Any q4 path turns fp32 noise into whole-step code flips when a value lands within ~1e-6 of a half-way point, and
 the token-by-token decode then hit one: layer 7, position 90, 1.9e-6 steps from the tie. It moved decode from 6e-5
 to 0.16 max |Δlogit| at a mean KL of 4e-6; the reference's own decode vs prefill differs by 7e-3 from the same

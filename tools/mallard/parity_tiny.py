@@ -18,7 +18,7 @@ chunked prefill and token-by-token decode. Cache modes:
 Two model variants: `full` (the tiny release as exported) and `attn` (the same with every Gated-DeltaNet out_proj
 zeroed, so the comparison sees the converted attention without the upstream qwen35 GDN numerics). A `floor` row runs
 the unconverted tiny Qwen3.5 base through the upstream qwen35 arch for scale. The gate (exit code) is the `attn`
-variant: exact cache max |logit diff| <= 1e-4, fp8 cache mean KL <= 1e-4, top-1 agreement 1.0 in every run.
+variant: exact cache max |logit diff| <= 1e-4 and top-1 agreement 1.0, fp8 cache mean KL <= 1e-4.
 
 Prints one line per case (max |logit diff|, mean / max KL(ref || llama.cpp), top-1 agreement) and a JSON summary.
 """
@@ -269,7 +269,10 @@ def main():
                         # from the tie, takes token-by-token decode from 6e-5 to 0.16 max |d| at KL 4e-6)
                         if vname == "attn" and mode == "exact" and (st["max_abs"] > 1e-4 or st["top1"] < 1.0):
                             failed = True
-                        if vname == "attn" and mode == "fp8" and (st["mean_kl"] > 1e-4 or st["top1"] < 1.0):
+                        # no top-1 term for fp8: the reference against itself with 1e-5 relative noise on its MLP
+                        # outputs gives top-1 0.96-0.99 (max |d| 0.18-0.39, KL 1.6-5e-5) on this near-flat tiny model
+                        # (logit std 0.23), and the CUDA build's fp32 roundoff sits at that level
+                        if vname == "attn" and mode == "fp8" and st["mean_kl"] > 1e-4:
                             failed = True
         patch_cache(attn_cls, "default", mod)
 

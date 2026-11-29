@@ -17,6 +17,62 @@
 
 </div>
 
+## Obit Mallard (this fork, branch `mallard`)
+
+This fork adds `LLM_ARCH_MALLARD` for Obit Mallard 1.0 (9B; the 27B uses the same arch). Mallard is Qwen3.5's hybrid
+with its full-attention layers converted to an MLA latent cache read through a DSA lightning indexer (top-4096 keys).
+The design, parity numbers and quantization rules are in [MALLARD.md](MALLARD.md).
+
+**Status (2026-11-29): beta.**
+- **CPU:** the tiny-model parity gate passes.
+- **9B on H100 (CUDA):** decode-vs-prefill (G3) passes, and the q8_0 indexer-key default is kept.
+- **Port exactness bar (G1): missed.** fp8emu KL vs the release is 1.6e-3 at 8k and 2.2e-3 at 32k. That is the
+  release's own level against itself at a different prefill chunking (1.9e-3 / 2.1e-3), but above the bar derived from
+  the qwen35 floor. Expect 4-bit latent noise of that size; FORMAT.md §8 has the reference's own floors.
+- **Not supported:** flash attention (forced off), context shift / K-shift and MTP.
+- **Untested:** multi-sequence / unified KV and session save / restore.
+- Only llama-completion, llama-perplexity, llama-imatrix, llama-bench and llama-mallard-logits have been run.
+
+```sh
+# build (CPU: drop -DGGML_CUDA=ON; sm_86 = RTX 30xx / A40, sm_89 = RTX 40xx, sm_90 = H100)
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES="86;90" -DGGML_NATIVE=OFF
+cmake --build build -j 16 --target llama-completion llama-quantize llama-imatrix llama-perplexity llama-bench \
+    llama-mallard-logits llama-mallard-cachefmt
+
+# convert the HF release (BF16 keeps its bf16 weights bit-exact); this tree's gguf-py is picked up automatically
+python convert_hf_to_gguf.py /path/to/Obit-Mallard-1.0-9B --outtype bf16 --outfile Obit-Mallard-1.0-9B-BF16.gguf
+# quantize (Mallard's MLA / indexer tensors stay at Q8_0; UD 3.1 recipes: MALLARD.md section 5)
+build/bin/llama-quantize Obit-Mallard-1.0-9B-BF16.gguf Obit-Mallard-1.0-9B-Q8_0.gguf Q8_0
+
+# run: keep -ub small at long context (each converted layer holds n_kv x n_ubatch x 16 heads of fp32 scores:
+# about 1.1 GB at 131k with -ub 128)
+build/bin/llama-completion -m Obit-Mallard-1.0-9B-Q8_0.gguf -c 131072 -ub 128 -ngl 99 -p "..."
+```
+
+Cache flags. The cache has three parts per converted layer:
+- the latent + rope-key row, set by `-ctk`;
+- the k-norm scalars, always f32;
+- the indexer keys, set by `-ctv`.
+
+Bytes per token for the 9B, which has 8 converted layers (llama.cpp logs the types at load as `mallard cache: ...`):
+
+| setting | latent + rope keys | indexer keys | B / token (9B) | at 131k / 262k |
+|---|---|---|---|---|
+| default (`-ctk` / `-ctv` left at f16) | q4_1 (FORMAT.md rounding) | q8_0 | 6,336 | 0.83 / 1.66 GB |
+| `LLAMA_MALLARD_IX_CACHE=fp8emu` (parity reference: FORMAT.md FP8 E4M3 keys, emulated, held in f32) | q4_1 | FP8 values in f32 | 9,344 | 1.22 / 2.45 GB |
+| `LLAMA_MALLARD_KV_EXACT=1 -ctk f32 -ctv f32` (no cache rounding; `KV_EXACT` takes `-ctk` / `-ctv` literally) | f32 | f32 | 36,992 | 4.85 / 9.70 GB |
+| for scale: the release's FORMAT.md records | q4_1 | FP8 E4M3 | 6,288 | 0.82 / 1.65 GB |
+| for scale: stock Qwen3.5-9B, f16 K/V | | | 32,768 | 4.29 / 8.59 GB |
+
+The Gated-DeltaNet state is a constant on top, the same as Qwen3.5's.
+
+Other switches:
+- `LLAMA_MALLARD_ACT_BF16=0|1` rounds activations to bf16 at the release's points before the cache quantizers. It is on
+  by default for non-F32/F16 weights.
+- `NVIDIA_TF32_OVERRIDE=0` makes every CUDA F32 x F32 matmul IEEE fp32 (no TF32); use it for parity work.
+- To check the cache quantizers against the release's packers:
+  `python tools/mallard/test_cachefmt.py --bin build/bin --release <release dir> [--dev gpu]`.
+
 ## Quick start
 
 A few options to get `llama.cpp` installed on your machine:
