@@ -29,6 +29,16 @@ The design, parity numbers and quantization rules are in [MALLARD.md](MALLARD.md
 - **Port exactness bar (G1): missed.** fp8emu KL vs the release is 1.6e-3 at 8k and 2.2e-3 at 32k. That is the
   release's own level against itself at a different prefill chunking (1.9e-3 / 2.1e-3), but above the bar derived from
   the qwen35 floor. Expect 4-bit latent noise of that size; FORMAT.md §8 has the reference's own floors.
+- **Speed (A40, 9B UD-Q4_K_XL, `-ngl 99`):**
+  - At short context: pp512 3,430 tok/s and tg128 82 tok/s.
+  - Decode by depth: tg128 49 / 40 / 23 tok/s at 8k / 32k / 131k context (`-ub 256`).
+  - Decode reads only the top-4096 selected latent rows (the decode gather, on by default;
+    `LLAMA_MALLARD_DECODE_GATHER=0` restores the whole-cache read, 8.8 tok/s at 32k).
+  - Long-context prefill still reads the whole cache: pp512 at 32k depth is about 570 tok/s.
+  - Details: MALLARD.md section 6.
+- **Long-context logit checks:** a few copy-heavy positions are very sensitive to engine noise, in the HF release too.
+  A chunk-size change alone moves the release's own logits by KL 0.36 on one 32k row. Compare engines over several
+  rows (MALLARD.md section 7, item 9).
 - **Not supported:** flash attention (forced off), context shift / K-shift and MTP.
 - **Untested:** multi-sequence / unified KV and session save / restore.
 - Only llama-completion, llama-perplexity, llama-imatrix, llama-bench and llama-mallard-logits have been run.
@@ -67,6 +77,8 @@ Bytes per token for the 9B, which has 8 converted layers (llama.cpp logs the typ
 The Gated-DeltaNet state is a constant on top, the same as Qwen3.5's.
 
 Other switches:
+- `LLAMA_MALLARD_DECODE_GATHER=0|1` (default 1): the gathered decode read for ubatches of at most 8 tokens past 4096
+  context; 0 is the whole-cache read.
 - `LLAMA_MALLARD_ACT_BF16=0|1` rounds activations to bf16 at the release's points before the cache quantizers. It is on
   by default for non-F32/F16 weights.
 - `NVIDIA_TF32_OVERRIDE=0` makes every CUDA F32 x F32 matmul IEEE fp32 (no TF32); use it for parity work.

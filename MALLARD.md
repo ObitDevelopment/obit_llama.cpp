@@ -87,6 +87,21 @@ Rows with t + 1 <= k select every causal key automatically. When n_kv <= k the i
 Flash attention is forced off for this arch. The per-key, per-group scalar s multiplies only the nope part of the
 score, so it does not fit an FA kernel without rebuilding K.
 
+**Decode gather (FORMAT.md §4.7).** When n_kv > k, a single sequence is in the ubatch and it has at most 8 query rows
+(token-by-token decode, small speculative batches), the read skips the whole-cache path. Instead, for each query row:
+
+```
+idx      = top_k row t                                   (k cell indices)
+rows     = get_rows(cache rows, idx) -> f32 [r + G·rot, k]   c_g = rows[:r], kr_g = rows[r:]
+s_g      = get_rows(s, idx);  mask_g = get_rows(kq_mask row t, idx)   (causal mask; the selection is the gather)
+o_t      = c_g^T softmax((s_g * q~ . c_g + q_rope . kr_g) / sqrt(hd) + mask_g)
+```
+
+The cost per token is set by k, not by n_kv: it dequantizes 4,096 latent rows instead of the whole cache and builds
+no n_kv-wide score or top-k mask. The math is identical to the whole-cache read: masked keys contribute exp(-inf) = 0
+there. Below k, larger ubatches and prefill keep the whole-cache read. `LLAMA_MALLARD_DECODE_GATHER=0` switches the
+gather off (the old whole-cache decode, for comparison).
+
 ### 1.3 Cache
 
 The cache is a `llama_memory_hybrid_idx` with three parts:
@@ -440,6 +455,22 @@ The graph uses only stock ggml ops. On the CUDA backend (`ggml_backend_cuda_supp
 | `top_k` over n_kv | supported with CUB (`GGML_CUDA_USE_CUB`, CUDA ≥ 11.7, the default); without CUB only n_kv ≤ 1024 |
 | cpy q4_1 → f32 of the strided rope-key view (not contiguous across rows) | supported by the type check, **unverified on device** |
 | `ggml_lightning_indexer` (fused DSA scores) | **not used**: the CUDA kernel needs 32 or 64 indexer heads; Mallard has 4 |
+| get_rows from q4_1 (decode gather) | supported |
+
+Speed. These are A40 numbers: 9B UD-Q4_K_XL (5.48 GiB), llama-bench `-ngl 99`, CUDA 12.1, sm_86. The depth rows use
+`-ub 256 -d <depth>`. Gather is on by default (`LLAMA_MALLARD_DECODE_GATHER=1`).
+
+| test | whole-cache decode (0c16e5b) | decode gather (46ee06d41) |
+|---|---|---|
+| pp512 | 3,504 | 3,430 ± 288 |
+| tg128 | 82.1 | 81.9 |
+| tg128 @ d8192 | | 48.9 |
+| tg128 @ d32768 | 8.84 | 39.8 (gather off in the same job: 8.83) |
+| tg128 @ d131072 | | 23.0 |
+| pp512 @ d32768 (`-ub 256`) | 567 | (prefill unchanged: whole-cache read) |
+
+The release's HF reference with its own gather gets about 12 tok/s at 16k-64k. Long-context prefill is still the
+whole-cache read (§7 item 1 (b)).
 
 ## 7. Gaps and open questions
 
@@ -450,10 +481,19 @@ The graph uses only stock ggml ops. On the CUDA backend (`ggml_backend_cuda_supp
      - the indexer scores (n_kv × 4 × n_ubatch × 4 B).
    - At 131k context with -ub 512 on the 9B, kq alone is 4.3 GB. With -ub 128 it is about 1.1 GB, plus 1.1 GB for c
      and its transpose.
-   - Decode re-dequantizes the whole latent each token, roughly 2 GB of traffic per layer at 262k.
+   - The whole-cache decode re-dequantized the whole latent each token, roughly 2 GB of traffic per layer at 262k.
    - Fixes, in priority order:
-     - **(a) Decode gather** (~1 day): `get_rows` of the top-4096 latent rows per query, then attend over those only
-       (FORMAT.md §4.7 recommends this).
+     - **(a) Decode gather: done** (46ee06d41, §1.2). tg128 on the A40 at d32768 went from 8.84 to 39.8 tok/s, and is
+       23.0 at d131072 (§6). Parity against the whole-cache decode (9B UD-Q4_K_XL, A40):
+       - Prefill arms are bit-identical.
+       - One decode step after an identical 256-chunk prefill, 8 depths from 4.5k to 32k: KL mean 2.1e-4, top-1 8/8.
+         5 of 8 depths are bit-identical; 32k gives 2.7e-6.
+       - Exact f32 cache, 8k: step 0 is bit-identical.
+       - Over 256 sequential decode steps the two reads drift apart as any two fp orderings do: 8k KL 3.6e-3 /
+         top-1 98.8% (exact cache 8.2e-4 / 97.3%). This is the same size as each arm's own decode vs prefill (6.7e-3 /
+         6.9e-3), and at 32k it is dominated by item 9.
+       - Against the HF release's prefill, the gathered decode is as close as the whole-cache one: steps
+         128-256 at 32k give KL 1.6e-2 for both, the Q4-weights level.
      - **(b) Prefill:** query sub-blocking, or an un-absorbed K/V rebuild into flash attention (~1-2 days).
      - **(c) Fused indexer:** a 4-head variant of the CUDA lightning-indexer kernel (~1 day).
 2. **FP8 indexer keys.** The emulation exists as an opt-in parity mode (`fp8emu`, §1.3). If the real-model G2 rule
@@ -479,6 +519,30 @@ The graph uses only stock ggml ops. On the CUDA backend (`ggml_backend_cuda_supp
    - the old 9B layout;
    - V3.1 shifted up one level.
 8. **MTP:** none (the release has no MTP head); `create_memory` refuses an MTP context.
+9. **Copy-region sensitivity (a model property, not a port bug).** Some long-context positions are hypersensitive to
+   engine noise, in the release as much as here. Test row: the last 256 tokens of a 32,768-token stream of llama.cpp
+   docs and source. In steps 32-128 the text copies a line from about 100 tokens back. Numbers are KL vs the HF
+   release's 256-chunk prefill (R_pf) by decode-step window (A40; llama.cpp = 9B UD-Q4_K_XL):
+
+   | arm | [0,32) | [32,128) | [128,256) | mean |
+   |---|---|---|---|---|
+   | HF prefill, 128-chunk (only the chunk size changes) | 0.78 | 0.69 | 3.3e-3 | 0.36 |
+   | HF decode, the release's gathered T == 1 read | 0.053 | 0.52 | 9.9e-4 | 0.20 |
+   | HF decode, `mallard_reference_decode=True` | 0.047 | 0.35 | 8.7e-4 | 0.14 |
+   | llama.cpp prefill | 0.61 | 1.91 | 1.7e-2 | 0.80 |
+   | llama.cpp decode, gather | 0.76 | 1.91 | 1.6e-2 | 0.82 |
+   | llama.cpp decode, whole-cache read | 0.76 | 1.98 | 1.6e-2 | 0.85 |
+
+   - The release swings by KL 0.36 from a prefill chunk change alone.
+   - The same protocol on a stock qwen35 hybrid (Qwen3.8-27B UD-Q4_K_XL, dense attention) shows no burst: llama.cpp
+     decode vs prefill is 5.5e-4 at 32k, top-1 1.000.
+   - The burst is there with an exact f32 cache (0.35) and with TF32 off (0.51), so neither the q4_1 cache nor TF32
+     causes it. The likely cause is the DSA top-k selection: in a sensitive state, a near-threshold key moving in or out
+     of the top 4096 changes the copy source.
+   - Outside such windows all arms are at their usual levels.
+   - The release's long-context quality evaluations (RULER, LongBench) are unaffected as measured.
+   - What it means in practice: decode-vs-prefill or engine-vs-engine logit checks at long context need several rows
+     and a per-window view. A single 32k row can read KL 0.4 with nothing wrong.
 
 ### FORMAT.md vs the repo math (noted while porting)
 
