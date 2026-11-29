@@ -457,17 +457,23 @@ The graph uses only stock ggml ops. On the CUDA backend (`ggml_backend_cuda_supp
 | `ggml_lightning_indexer` (fused DSA scores) | **not used**: the CUDA kernel needs 32 or 64 indexer heads; Mallard has 4 |
 | get_rows from q4_1 (decode gather) | supported |
 
-Speed. These are A40 numbers: 9B UD-Q4_K_XL (5.48 GiB), llama-bench `-ngl 99`, CUDA 12.1, sm_86. The depth rows use
-`-ub 256 -d <depth>`. Gather is on by default (`LLAMA_MALLARD_DECODE_GATHER=1`).
+Speed. These are A40 numbers: 9B UD-Q4_K_XL (5.48 GiB), llama-bench `-ngl 99`, nvcc 12.6 (the `cuda/12.1.0`
+module) with gcc 11, sm_86. The depth rows use `-ub 256 -d <depth>`. Gather is on by default
+(`LLAMA_MALLARD_DECODE_GATHER=1`).
 
-| test | whole-cache decode (0c16e5b) | decode gather (46ee06d41) |
+| test | whole-cache decode (0c16e5b) | decode gather (d9fe05b) |
 |---|---|---|
-| pp512 | 3,504 | 3,430 ± 288 |
-| tg128 | 82.1 | 81.9 |
-| tg128 @ d8192 | | 48.9 |
-| tg128 @ d32768 | 8.84 | 39.8 (gather off in the same job: 8.83) |
+| pp512 | 3,504 | 3,489 ± 312 |
+| tg128 | 82.1 | 82.1 |
+| pp512 @ d8192 | | 1,771 |
+| tg128 @ d8192 | | 49.0 |
+| pp512 @ d32768 | 567 | 567 (prefill is the whole-cache read in both) |
+| tg128 @ d32768 | 8.84 | 39.8 (gather off: 8.83) |
+| pp512 @ d131072 | | 158 |
 | tg128 @ d131072 | | 23.0 |
-| pp512 @ d32768 (`-ub 256`) | 567 | (prefill unchanged: whole-cache read) |
+
+The same build, run as a user would (download the GGUF, then llama-completion and llama-server), works end to end:
+llama-completion gives 81.6 tok/s eval, and llama-server answers a /v1/chat/completions request at 77.9 tok/s.
 
 The release's HF reference with its own gather gets about 12 tok/s at 16k-64k. Long-context prefill is still the
 whole-cache read (§7 item 1 (b)).

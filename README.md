@@ -30,18 +30,19 @@ The design, parity numbers and quantization rules are in [MALLARD.md](MALLARD.md
   release's own level against itself at a different prefill chunking (1.9e-3 / 2.1e-3), but above the bar derived from
   the qwen35 floor. Expect 4-bit latent noise of that size; FORMAT.md §8 has the reference's own floors.
 - **Speed (A40, 9B UD-Q4_K_XL, `-ngl 99`):**
-  - At short context: pp512 3,430 tok/s and tg128 82 tok/s.
+  - At short context: pp512 3,490 tok/s and tg128 82 tok/s.
   - Decode by depth: tg128 49 / 40 / 23 tok/s at 8k / 32k / 131k context (`-ub 256`).
   - Decode reads only the top-4096 selected latent rows (the decode gather, on by default;
     `LLAMA_MALLARD_DECODE_GATHER=0` restores the whole-cache read, 8.8 tok/s at 32k).
-  - Long-context prefill still reads the whole cache: pp512 at 32k depth is about 570 tok/s.
+  - Long-context prefill still reads the whole cache: pp512 at 8k / 32k / 131k depth is 1,771 / 567 / 158 tok/s.
   - Details: MALLARD.md section 6.
 - **Long-context logit checks:** a few copy-heavy positions are very sensitive to engine noise, in the HF release too.
   A chunk-size change alone moves the release's own logits by KL 0.36 on one 32k row. Compare engines over several
   rows (MALLARD.md section 7, item 9).
 - **Not supported:** flash attention (forced off), context shift / K-shift and MTP.
 - **Untested:** multi-sequence / unified KV and session save / restore.
-- Only llama-completion, llama-perplexity, llama-imatrix, llama-bench and llama-mallard-logits have been run.
+- Only llama-completion, llama-server (/v1/chat/completions), llama-perplexity, llama-imatrix, llama-bench and
+  llama-mallard-logits have been run.
 
 ```sh
 # build (CPU: drop -DGGML_CUDA=ON; sm_86 = RTX 30xx / A40, sm_89 = RTX 40xx, sm_90 = H100)
