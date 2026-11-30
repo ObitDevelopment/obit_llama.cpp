@@ -478,6 +478,36 @@ llama-completion gives 81.6 tok/s eval, and llama-server answers a /v1/chat/comp
 The release's HF reference with its own gather gets about 12 tok/s at 16k-64k. Long-context prefill is still the
 whole-cache read (§7 item 1 (b)).
 
+### 6.1 Speculative decoding with Qwen's MTP head
+
+Mallard keeps Qwen's trunk and final norm, so the base model's own multi-token-prediction (MTP) head drafts for it
+unchanged. The head is a separate qwen35 GGUF (`convert_hf_to_gguf.py --mtp` on the stock checkpoint):
+
+- 9B: `mtp-Qwen3.5-9B-Q8_0.gguf` in the 9B release repo (Qwen3.5-9B's head, 2.4 GB);
+- 27B: `mtp-Qwen3.8-27B-Q8_0.gguf` from ggml-org/Qwen3.8-27B-GGUF (3.2 GB).
+
+The graph emits `t_h_nextn` (the post-norm hidden state) for every output row, which the draft context reads
+(`--spec-type draft-mtp`). Usage: add `-md <mtp gguf> -ngld 99 --spec-type draft-mtp --spec-draft-n-max N` to
+llama-server, llama-cli or llama-speculative-simple.
+
+A40, UD-Q4_K_XL target, Q8_0 head, greedy, 9 prompts (3 code, 3 prose, 3 tool-call turns, 512 new tokens; kit in
+`tools/mallard/spec/`). Stock Qwen with the same head, same quant family, is the floor:
+
+| model | no spec | best n_max | with spec | speedup | draft accept | stock Qwen: no spec / spec / accept |
+|---|---|---|---|---|---|---|
+| 9B | 79.2 tok/s | 2 | 105.1 tok/s | 1.33x | 65% | 86.4 / 110.4 (1.28x) / 65% |
+| 27B | 27.1 tok/s | 3 | 48.8 tok/s | 1.80x | 58% | 29.7 / 52.7 (1.77x) / 63% |
+
+- The head transfers: acceptance on Mallard is within 5 points of stock Qwen's, so no retraining was needed.
+- llama-server, one code request (no thinking, temperature 0, 400 tokens max): 9B 78.5 -> 131.9 tok/s at n_max 2
+  (accept 93%, text identical to the run without the draft); 27B 27.8 -> 65.9 tok/s at n_max 3 (accept 91%).
+- Longer drafts lose on these cards: 9B n_max 5 / 7 give 1.12x / 0.91x; 27B n_max 5 / 7 give 1.65x / 1.36x.
+  `--spec-draft-p-min` (0.5-0.8) raised acceptance but lowered speed in every arm. Tool-call turns accept the most
+  (2.2x on the 9B at n_max 7 on an H100, BF16).
+- Greedy text with speculation is not always identical to greedy text without it: verifying N tokens in one batch
+  uses a different matmul path than single-token decode, and Q4 weights turn that into near-tie flips. Stock Qwen does
+  the same (6 of 9 prompts differ at n_max 2), so it is a llama.cpp batched-verify property, not a Mallard cache bug.
+
 ## 7. Gaps and open questions
 
 1. **Long-context memory and speed.** The read is an explicit-score absorbed MLA.
@@ -524,7 +554,7 @@ whole-cache read (§7 item 1 (b)).
    - V3.1 mapped by depth;
    - the old 9B layout;
    - V3.1 shifted up one level.
-8. **MTP:** none (the release has no MTP head); `create_memory` refuses an MTP context.
+8. **MTP:** the release ships no MTP layer of its own; Qwen's head drafts for it as a separate GGUF (§6.1).
 9. **Copy-region sensitivity (a model property, not a port bug).** Some long-context positions are hypersensitive to
    engine noise, in the release as much as here. Test row: the last 256 tokens of a 32,768-token stream of llama.cpp
    docs and source. In steps 32-128 the text copies a line from about 100 tokens back. Numbers are KL vs the HF
