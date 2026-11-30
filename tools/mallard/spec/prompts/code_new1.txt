@@ -1,0 +1,7 @@
+<|im_start|>user
+Write a complete Rust module that implements a bounded lock-free single-producer single-consumer ring buffer over a fixed-size array, with tests covering wrap-around and full/empty boundaries. Output only the code.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+

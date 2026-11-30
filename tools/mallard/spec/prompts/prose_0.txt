@@ -1,0 +1,8 @@
+<|im_start|>user
+(conversation 8000, session 0)
+Explain, in three paragraphs and without any lists, why a lighthouse keeper in the 1890s would have had a different relationship to weather than a modern shipping dispatcher does.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+

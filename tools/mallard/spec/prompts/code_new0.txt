@@ -1,0 +1,7 @@
+<|im_start|>user
+Write a complete Python module implementing a columnar CSV reader with schema inference, streaming chunk iteration, and RFC 4180 quoting. Include docstrings and two doctest examples. Output only the code.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+

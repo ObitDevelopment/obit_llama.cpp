@@ -217,7 +217,9 @@ llama_model_mallard::graph::graph(const llama_model & model, const llm_graph_par
             cur = build_layer_attn_mla(inp->get_attn(), mctx_idx, k_idxs_idx, cur, inp_pos, il);
         }
 
-        if (il == n_layer - 1 && inp_out_ids) {
+        // a separate MTP draft (qwen35 mtp-*.gguf, --spec-type draft-mtp) reads h_nextn: keep every row until the
+        // output norm unless the context asked for the masked rows only (as llama_model_qwen35::graph does)
+        if (il == n_layer - 1 && inp_out_ids && (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked)) {
             cur   = ggml_get_rows(ctx0, cur,   inp_out_ids);
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }
@@ -244,6 +246,13 @@ llama_model_mallard::graph::graph(const llama_model & model, const llm_graph_par
     cur = inpL;
 
     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+
+    cb(cur, "h_nextn", -1);
+    res->t_h_nextn = cur;
+
+    if (cparams.embeddings_nextn && !cparams.embeddings_nextn_masked && inp_out_ids) {
+        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+    }
 
     cb(cur, "result_norm", -1);
     res->t_embd = cur;

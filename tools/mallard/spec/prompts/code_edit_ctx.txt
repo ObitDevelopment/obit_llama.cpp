@@ -1,0 +1,244 @@
+<|im_start|>user
+Here is a Rust function. Rewrite the whole function so that it (1) returns `Result<u64, ParseIntError>` instead of panicking, (2) skips blank lines, and (3) does one pass with no intermediate Vec. Output only the complete updated Rust code in one code block, with no explanation.
+
+```rust
+fn sum_lines(text: &str) -> u64 {
+    let nums: Vec<u64> = text.lines().map(|l| l.trim().parse().unwrap()).collect();
+    let mut total = 0;
+    for n in nums {
+        total += n;
+    }
+    total
+}
+```
+
+Here is the file:
+
+```rust
+//! Line-oriented numeric helpers for a small log-processing tool.
+//!
+//! Every function here reads plain text, one record per line, and either sums,
+//! counts or buckets the numbers it finds. Blank lines and `#` comments are
+//! ignored by the newer helpers; `sum_lines` predates that rule.
+
+use std::collections::BTreeMap;
+use std::num::ParseIntError;
+
+/// Count the lines that are neither blank nor a `#` comment.
+pub fn count_records(text: &str) -> usize {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .count()
+}
+
+fn sum_lines(text: &str) -> u64 {
+    let nums: Vec<u64> = text.lines().map(|l| l.trim().parse().unwrap()).collect();
+    let mut total = 0;
+    for n in nums {
+        total += n;
+    }
+    total
+}
+
+/// Parse `key=value` records into a sorted map. Later keys win.
+///
+/// A line without `=` is an error; the error names the 1-based line number so
+/// that a caller can point the user at it.
+pub fn parse_pairs(text: &str) -> Result<BTreeMap<String, i64>, String> {
+    let mut out = BTreeMap::new();
+    for (i, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (k, v) = line
+            .split_once('=')
+            .ok_or_else(|| format!("line {}: expected key=value", i + 1))?;
+        let v: i64 = v
+            .trim()
+            .parse()
+            .map_err(|e: ParseIntError| format!("line {}: {}", i + 1, e))?;
+        out.insert(k.trim().to_string(), v);
+    }
+    Ok(out)
+}
+
+/// A fixed-width histogram over non-negative values.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Histogram {
+    width: u64,
+    buckets: Vec<u64>,
+    overflow: u64,
+}
+
+impl Histogram {
+    /// `n` buckets of `width` each; values at or past `n * width` go to overflow.
+    pub fn new(width: u64, n: usize) -> Self {
+        assert!(width > 0, "bucket width must be positive");
+        Histogram { width, buckets: vec![0; n], overflow: 0 }
+    }
+
+    pub fn add(&mut self, value: u64) {
+        let idx = (value / self.width) as usize;
+        match self.buckets.get_mut(idx) {
+            Some(b) => *b += 1,
+            None => self.overflow += 1,
+        }
+    }
+
+    pub fn total(&self) -> u64 {
+        self.buckets.iter().sum::<u64>() + self.overflow
+    }
+
+    /// The smallest bucket upper edge at or below which `q` of the values fall.
+    /// Returns `None` when empty or when the quantile lands in overflow.
+    pub fn quantile_edge(&self, q: f64) -> Option<u64> {
+        let total = self.total();
+        if total == 0 {
+            return None;
+        }
+        let want = (q.clamp(0.0, 1.0) * total as f64).ceil() as u64;
+        let mut seen = 0;
+        for (i, b) in self.buckets.iter().enumerate() {
+            seen += b;
+            if seen >= want.max(1) {
+                return Some((i as u64 + 1) * self.width);
+            }
+        }
+        None
+    }
+
+    /// Merge another histogram with the same shape into this one.
+    pub fn merge(&mut self, other: &Histogram) -> Result<(), String> {
+        if other.width != self.width || other.buckets.len() != self.buckets.len() {
+            return Err("histogram shapes differ".to_string());
+        }
+        for (a, b) in self.buckets.iter_mut().zip(&other.buckets) {
+            *a += b;
+        }
+        self.overflow += other.overflow;
+        Ok(())
+    }
+}
+
+/// Bucket every numeric record of `text` into a histogram, skipping blanks and
+/// comments, and stopping at the first value that does not parse.
+pub fn histogram_of(text: &str, width: u64, n: usize) -> Result<Histogram, ParseIntError> {
+    let mut h = Histogram::new(width, n);
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        h.add(line.parse()?);
+    }
+    Ok(h)
+}
+
+/// Running mean and variance (Welford), for streams too long to keep.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Running {
+    n: u64,
+    mean: f64,
+    m2: f64,
+}
+
+impl Running {
+    pub fn push(&mut self, x: f64) {
+        self.n += 1;
+        let d = x - self.mean;
+        self.mean += d / self.n as f64;
+        self.m2 += d * (x - self.mean);
+    }
+
+    pub fn mean(&self) -> Option<f64> {
+        (self.n > 0).then_some(self.mean)
+    }
+
+    /// Sample variance; needs at least two values.
+    pub fn variance(&self) -> Option<f64> {
+        (self.n > 1).then(|| self.m2 / (self.n - 1) as f64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn count_skips_blanks_and_comments() {
+        assert_eq!(count_records("1\n\n# note\n2\n   \n3\n"), 3);
+        assert_eq!(count_records(""), 0);
+    }
+
+    #[test]
+    fn sum_of_plain_lines() {
+        assert_eq!(sum_lines("1\n2\n3"), 6);
+        assert_eq!(sum_lines(" 40 \n2"), 42);
+    }
+
+    #[test]
+    fn pairs_later_keys_win() {
+        let m = parse_pairs("a=1\nb = 2\n# c=3\na=7\n").unwrap();
+        assert_eq!(m.get("a"), Some(&7));
+        assert_eq!(m.get("b"), Some(&2));
+        assert_eq!(m.get("c"), None);
+    }
+
+    #[test]
+    fn pairs_report_the_line_number() {
+        let e = parse_pairs("a=1\n\nnot a pair\n").unwrap_err();
+        assert!(e.starts_with("line 3:"), "{e}");
+        let e = parse_pairs("a=x\n").unwrap_err();
+        assert!(e.starts_with("line 1:"), "{e}");
+    }
+
+    #[test]
+    fn histogram_buckets_and_overflow() {
+        let mut h = Histogram::new(10, 3);
+        for v in [0, 9, 10, 25, 30, 99] {
+            h.add(v);
+        }
+        assert_eq!(h.buckets, vec![2, 1, 1]);
+        assert_eq!(h.overflow, 2);
+        assert_eq!(h.total(), 6);
+    }
+
+    #[test]
+    fn quantile_edges() {
+        let h = histogram_of("1\n2\n15\n# skip\n\n27\n", 10, 3).unwrap();
+        assert_eq!(h.quantile_edge(0.5), Some(10));
+        assert_eq!(h.quantile_edge(1.0), Some(30));
+        assert_eq!(Histogram::new(10, 3).quantile_edge(0.5), None);
+    }
+
+    #[test]
+    fn merge_needs_the_same_shape() {
+        let mut a = Histogram::new(5, 2);
+        let mut b = Histogram::new(5, 2);
+        a.add(1);
+        b.add(7);
+        b.add(100);
+        a.merge(&b).unwrap();
+        assert_eq!(a.total(), 3);
+        assert!(a.merge(&Histogram::new(5, 3)).is_err());
+    }
+
+    #[test]
+    fn running_mean_and_variance() {
+        let mut r = Running::default();
+        assert_eq!(r.mean(), None);
+        for x in [2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0] {
+            r.push(x);
+        }
+        assert!((r.mean().unwrap() - 5.0).abs() < 1e-12);
+        assert!((r.variance().unwrap() - 32.0 / 7.0).abs() < 1e-12);
+    }
+}
+
+```<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
