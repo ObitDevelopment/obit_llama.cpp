@@ -24,7 +24,10 @@ def gen_text(tag, cfg, name):
         tail = open(os.path.join(prompts, name + ".txt"), errors="replace").read().rstrip("\n")[-64:]
         i = s.find(tail)
         s = s[i + len(tail):] if i >= 0 else s
-    return s.strip("\n")
+    s = s.rstrip()
+    if s.endswith("[end of text]"):  # llama-completion marks EOS; llama-speculative-simple does not
+        s = s[:-len("[end of text]")]
+    return s.strip()
 
 
 def common_prefix(a, b):
