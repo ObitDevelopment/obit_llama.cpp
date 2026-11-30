@@ -461,7 +461,7 @@ Speed. These are A40 numbers: 9B UD-Q4_K_XL (5.48 GiB), llama-bench `-ngl 99`, n
 with gcc 11, sm_86. The depth rows use `-ub 256 -d <depth>`. Gather is on by default
 (`LLAMA_MALLARD_DECODE_GATHER=1`).
 
-| test | whole-cache decode (0c16e5b) | decode gather (d9fe05b) |
+| test | whole-cache decode (5e0a94b) | decode gather (8d199e1) |
 |---|---|---|
 | pp512 | 3,504 | 3,489 ± 312 |
 | tg128 | 82.1 | 82.1 |
@@ -489,7 +489,7 @@ whole-cache read (§7 item 1 (b)).
      and its transpose.
    - The whole-cache decode re-dequantized the whole latent each token, roughly 2 GB of traffic per layer at 262k.
    - Fixes, in priority order:
-     - **(a) Decode gather: done** (46ee06d41, §1.2). tg128 on the A40 at d32768 went from 8.84 to 39.8 tok/s, and is
+     - **(a) Decode gather: done** (e09608cb6, §1.2). tg128 on the A40 at d32768 went from 8.84 to 39.8 tok/s, and is
        23.0 at d131072 (§6). Parity against the whole-cache decode (9B UD-Q4_K_XL, A40):
        - Prefill arms are bit-identical.
        - One decode step after an identical 256-chunk prefill, 8 depths from 4.5k to 32k: KL mean 2.1e-4, top-1 8/8.
