@@ -457,8 +457,8 @@ The graph uses only stock ggml ops. On the CUDA backend (`ggml_backend_cuda_supp
 | `ggml_lightning_indexer` (fused DSA scores) | **not used**: the CUDA kernel needs 32 or 64 indexer heads; Mallard has 4 |
 | get_rows from q4_1 (decode gather) | supported |
 
-Speed. These are A40 numbers: 9B UD-Q4_K_XL (5.48 GiB), llama-bench `-ngl 99`, nvcc 12.6 (the `cuda/12.1.0`
-module) with gcc 11, sm_86. The depth rows use `-ub 256 -d <depth>`. Gather is on by default
+Speed. These are A40 numbers: 9B UD-Q4_K_XL (5.48 GiB), llama-bench `-ngl 99`, nvcc 12.6
+with gcc 11, sm_86. The depth rows use `-ub 256 -d <depth>`. Gather is on by default
 (`LLAMA_MALLARD_DECODE_GATHER=1`).
 
 | test | whole-cache decode (0c16e5b) | decode gather (d9fe05b) |
