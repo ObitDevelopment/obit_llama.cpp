@@ -25,13 +25,13 @@ This section compares stock llama.cpp, this fork, and the hardware limit for Mal
 
 - **Card:** one NVIDIA A40 (sm_86, 48 GB), CUDA 12.1, gcc 11.
 - **Benchmark:** `llama-bench -ngl 99 -p 512 -n 128 -d <depth>`, with 2 repetitions at depth 0 and 1 at the other depths.
-- **Stock llama.cpp:** this fork's upstream base (4d9176092d), Qwen3.5-9B UD-Q4_K_XL, run with its defaults
+- **Stock llama.cpp:** this fork's upstream base (4d9176092d), Qwen3.5-9B / Qwen3.8-27B UD-Q4_K_XL, run with its defaults
   (`-ub 512`, `-fa auto`, f16 K/V).
-- **This fork:** `mallard` at a3590d04, Obit-Mallard-1.0-9B UD-Q4_K_XL, `-ub 256`.
+- **This fork:** `mallard` at a3590d04, Obit-Mallard-1.0-9B / 27B UD-Q4_K_XL, `-ub 256`.
 - **Absolute max:** the A40 limit for the Mallard model at that depth (see [Absolute max](#absolute-max)). Both
-  quants are the same Unsloth Dynamic 3.1 recipe. Mallard's weights are 67 MB smaller.
+  quants are the same Unsloth Dynamic 3.1 recipe.
 
-9B, tokens per second (2026-11-30):
+9B, tokens per second (2026-11-30). Mallard's weights are 67 MB smaller:
 
 | test | stock llama.cpp, Qwen3.5-9B | this fork, Mallard 9B | absolute max, Mallard 9B | fork % of max |
 |---|---|---|---|---|
@@ -44,7 +44,19 @@ This section compares stock llama.cpp, this fork, and the hardware limit for Mal
 | pp512 @ d131072 | 1,816 | 158 | 13,880 | 1.1% |
 | tg128 @ d131072 | 52.2 | 23.0 | 105.3 | 21.8% |
 
-27B: running.
+27B, tokens per second (2026-11-30). The rows compare Qwen3.8-27B with Mallard 27B, both UD-Q4_K_XL; Mallard's
+weights are 123 MB smaller:
+
+| test | stock llama.cpp, Qwen3.8-27B | this fork, Mallard 27B | absolute max, Mallard 27B | fork % of max |
+|---|---|---|---|---|
+| pp512 | 1,227 | 1,148 | 6,045 | 19.0% |
+| tg128 | 30.0 | 28.1 | 34.6 | 81.2% |
+| pp512 @ d8192 | 1,173 | 653 | 5,024 | 13.0% |
+| tg128 @ d8192 | 29.1 | 17.4 | 34.5 | 50.4% |
+| pp512 @ d32768 | 978 | 222 | 4,891 | 4.5% |
+| tg128 @ d32768 | 27.0 | 15.0 | 34.4 | 43.5% |
+| pp512 @ d131072 | 578 | 62.9 | 4,426 | 1.4% |
+| tg128 @ d131072 | 20.7 | 9.7 | 34.0 | 28.5% |
 
 **Where the fork stands.** Today the fork is slower than stock llama.cpp on stock Qwen at every depth, even though it
 reads far less cache. The gap has three causes, and each has a fix in progress:
@@ -82,17 +94,19 @@ model has to touch, using the same roofline accounting as our own inference engi
 
 The same accounting for stock Qwen on the same card:
 
-| 9B max, tok/s | stock Qwen3.5-9B (f16 KV) | Mallard 9B |
+| max, tok/s | stock Qwen (f16 KV) | Mallard |
 |---|---|---|
-| tg128 at depth 0 / 8k / 32k / 131k | 107 / 102 / 90 / 60 | 108 / 108 / 107 / 105 |
-| pp512 at depth 0 / 8k / 32k / 131k | 21.5k / 18.6k / 13.3k / 6.2k | 21.2k / 17.1k / 16.3k / 13.9k |
+| 9B tg128 at depth 0 / 8k / 32k / 131k | 107 / 102 / 90 / 60 | 108 / 108 / 107 / 105 |
+| 9B pp512 at depth 0 / 8k / 32k / 131k | 21.5k / 18.6k / 13.3k / 6.2k | 21.2k / 17.1k / 16.3k / 13.9k |
+| 27B tg128 at depth 0 / 8k / 32k / 131k | 34.3 / 33.3 / 30.5 / 22.9 | 34.6 / 34.5 / 34.4 / 34.0 |
+| 27B pp512 at depth 0 / 8k / 32k / 131k | 6.0k / 5.3k / 4.0k / 2.0k | 6.0k / 5.0k / 4.9k / 4.4k |
 
 Stock Qwen's limit falls with depth because every token rereads the whole f16 cache, 4.3 GB at 131k. Mallard's limit
-stays nearly flat. With the right kernels, Mallard at 131k can decode up to 1.75x and prefill up to 2.2x faster than
-stock Qwen. Below about 14k tokens of context, a dense f16 attention costs less compute than Mallard's 4,096-key sparse
+stays nearly flat. With the right kernels, Mallard at 131k can decode up to 1.75x faster than stock Qwen on the 9B and
+1.5x on the 27B, and prefill up to 2.2x faster on both. Below about 14k tokens of context, a dense f16 attention costs less compute than Mallard's 4,096-key sparse
 attention, so stock Qwen keeps a small prefill edge there.
 
-Stock llama.cpp already runs at 82-87% of stock Qwen's decode limit, so the speedup has to come from this fork's
+Stock llama.cpp already runs at 82-90% of stock Qwen's decode limit, so the speedup has to come from this fork's
 kernels.
 
 ## 1. Design
