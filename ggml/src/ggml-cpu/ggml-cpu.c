@@ -2089,6 +2089,14 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_lightning_indexer(params, tensor);
             } break;
+        case GGML_OP_MALLARD_INDEXER_TOPK:
+            {
+                ggml_compute_forward_mallard_indexer_topk(params, tensor);
+            } break;
+        case GGML_OP_MALLARD_SPARSE_ATTN:
+            {
+                ggml_compute_forward_mallard_sparse_attn(params, tensor);
+            } break;
         case GGML_OP_DSV4_HC_COMB:
             {
                 ggml_compute_forward_dsv4_hc_comb(params, tensor);
@@ -2426,6 +2434,8 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_SSM_CONV:
         case GGML_OP_SSM_SCAN:
         case GGML_OP_LIGHTNING_INDEXER:
+        case GGML_OP_MALLARD_INDEXER_TOPK:
+        case GGML_OP_MALLARD_SPARSE_ATTN:
             {
                 n_tasks = n_threads;
             } break;
@@ -3038,6 +3048,22 @@ struct ggml_cplan ggml_graph_plan(
                         // temp buffer for dequantizing lightning indexer keys
                         const int64_t ne10 = node->src[1]->ne[0];
                         cur += sizeof(float)*ne10*n_tasks;
+                    } break;
+                case GGML_OP_MALLARD_INDEXER_TOPK:
+                    {
+                        // scores [ns][n_rows][n_kv], per thread: a dequantised key, order keys and cell ids
+                        const int64_t D    = node->src[0]->ne[0];
+                        const int64_t n_kv = node->src[1]->ne[2];
+                        cur = sizeof(float)*(node->src[0]->ne[2]*node->src[0]->ne[3]*n_kv +
+                                             n_tasks*(D + 2*n_kv + 2*CACHE_LINE_SIZE_F32));
+                    } break;
+                case GGML_OP_MALLARD_SPARSE_ATTN:
+                    {
+                        // probabilities [n_rows][H][k], per thread one dequantised cache row
+                        const int64_t nrow = node->src[2]->ne[0];
+                        const int64_t K    = node->src[4]->ne[0];
+                        cur = sizeof(float)*(node->src[0]->ne[1]*node->src[0]->ne[2]*K +
+                                             n_tasks*(nrow + CACHE_LINE_SIZE_F32));
                     } break;
                 default:
                     break;

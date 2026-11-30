@@ -349,6 +349,19 @@ static bool mallard_decode_gather() {
     return on;
 }
 
+// Fused decode kernels (on by default; the switch keeps the stock-op path of the decode gather for comparison):
+// LLAMA_MALLARD_FUSED_INDEXER=0  the indexer score + top-k as stock ops (whole-cache f32 cast, mul_mat, ggml_top_k)
+//                                instead of ggml_mallard_indexer_topk, which reads the key cache in place.
+static bool mallard_env_on(const char * name) {
+    const char * v = getenv(name);
+    return !(v && *v && atoi(v) == 0);
+}
+
+static bool mallard_fused_indexer() {
+    static const bool on = mallard_env_on("LLAMA_MALLARD_FUSED_INDEXER");
+    return on;
+}
+
 ggml_tensor * llama_model_mallard::graph::build_layer_attn_mla(
         llm_graph_input_attn_kv      * inp_attn,
         const llama_kv_cache_context * mctx_idx,
@@ -671,7 +684,18 @@ ggml_tensor * llama_model_mallard::graph::build_layer_attn_mla(
     ggml_tensor * kq_mask_sel = kq_mask;
     ggml_tensor * top_k       = nullptr;
 
-    if (sparse) {
+    const ggml_type ix_type  = sparse ? mctx_idx->get_k(ctx0, il)->type : GGML_TYPE_COUNT;
+    const bool      fused_ix = gather && !layer.indexer_proj && mallard_fused_indexer() &&
+            (ix_type == GGML_TYPE_Q8_0 || ix_type == GGML_TYPE_F32 || ix_type == GGML_TYPE_F16);
+
+    if (fused_ix) {
+        // the scores, the ReLU-zero tie rule and the top-k in one op over the cache as stored: the same set as the
+        // stock-op path below up to fp32 summation order (its ties go to the lowest cell too), in cell order
+        ggml_tensor * ki_all = mctx_idx->get_k(ctx0, il); // [d_idx, 1, n_kv, 1]
+        ggml_tensor * qi4 = ggml_view_4d(ctx0, qi, d_idx, n_idx, n_tps, ns, qi->nb[1], qi->nb[2], qi->nb[2]*n_tps, 0);
+        top_k = ggml_mallard_indexer_topk(ctx0, qi4, ki_all, kq_mask, (int) n_top_k); // [n_top_k, n_tps, 1, 1]
+        cb(top_k, "top_k", il);
+    } else if (sparse) {
         ggml_tensor * ki_all = mctx_idx->get_k(ctx0, il); // [d_idx, 1, n_kv, ns]
         ki_all = ggml_view_4d(ctx0, ki_all, d_idx, n_kv, 1, ns, ki_all->nb[2], ki_all->nb[3], ki_all->nb[3], 0);
         ki_all = mallard_f32(ctx0, ki_all);
