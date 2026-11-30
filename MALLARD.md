@@ -15,8 +15,85 @@ Status:
 | Arch, converter, quantize rules | Done. |
 | CPU parity on a tiny random model | Passes (see [Parity](#parity)). |
 | UD 3.1 recipe tool | Done (see [Quantization](#quantization)). |
-| CUDA | Builds from stock ggml ops, but is not yet run. |
-| Real-model (9B / 27B) parity | Not yet run. |
+| CUDA | Runs end to end on A40 and H100 with stock ggml ops (section 6). Fused Mallard kernels are in progress. |
+| Real-model (9B / 27B) parity | 9B run on H100 (section 3.1). |
+| Speculative decoding | Works with Qwen's own MTP head (section 6.1). |
+
+## Performance
+
+This section compares stock llama.cpp, this fork, and the hardware limit for Mallard. It is updated as kernels land.
+
+- **Card:** one NVIDIA A40 (sm_86, 48 GB), CUDA 12.1, gcc 11.
+- **Benchmark:** `llama-bench -ngl 99 -p 512 -n 128 -d <depth>`, with 2 repetitions at depth 0 and 1 at the other depths.
+- **Stock llama.cpp:** this fork's upstream base (4d9176092d), Qwen3.5-9B UD-Q4_K_XL, run with its defaults
+  (`-ub 512`, `-fa auto`, f16 K/V).
+- **This fork:** `mallard` at a3590d04, Obit-Mallard-1.0-9B UD-Q4_K_XL, `-ub 256`.
+- **Absolute max:** the A40 limit for the Mallard model at that depth (see [Absolute max](#absolute-max)). Both
+  quants are the same Unsloth Dynamic 3.1 recipe. Mallard's weights are 67 MB smaller.
+
+9B, tokens per second (2026-11-30):
+
+| test | stock llama.cpp, Qwen3.5-9B | this fork, Mallard 9B | absolute max, Mallard 9B | fork % of max |
+|---|---|---|---|---|
+| pp512 | 3,671 | 3,349 | 21,189 | 15.8% |
+| tg128 | 87.8 | 82.1 | 108.3 | 75.8% |
+| pp512 @ d8192 | 3,544 | 1,759 | 17,066 | 10.3% |
+| tg128 @ d8192 | 84.1 | 49.0 | 107.7 | 45.5% |
+| pp512 @ d32768 | 2,971 | 560 | 16,317 | 3.4% |
+| tg128 @ d32768 | 74.9 | 39.5 | 107.2 | 36.9% |
+| pp512 @ d131072 | 1,816 | 158 | 13,880 | 1.1% |
+| tg128 @ d131072 | 52.2 | 23.0 | 105.3 | 21.8% |
+
+27B: running.
+
+**Where the fork stands.** Today the fork is slower than stock llama.cpp on stock Qwen at every depth, even though it
+reads far less cache. The gap has three causes, and each has a fix in progress:
+
+1. **Decode overhead in each converted layer.** At 8k the fork already decodes 35 tok/s slower than stock. That gap
+   is not cache reads. It is a fixed cost from stock-op plumbing:
+   - casting the q8_0 indexer keys to f32;
+   - a CUB top-k over all scores;
+   - a separate gather, dequant, matmul, softmax and matmul for the 4,096 selected rows.
+
+   Fix: a fused indexer-score + top-k kernel that reads the stored keys directly, and one fused sparse-attention
+   read.
+2. **Prefill is still a whole-cache read.** Each prompt token scores and attends over every cached row. That is why
+   pp512 falls from 3,349 to 158 tok/s at 131k. Fix: sparse prefill that attends only to each query's 4,096 selected
+   rows.
+3. **Speculative verify rows each run their own top-k.** Fix: score the 2-4 verify rows in one indexer pass.
+
+### Absolute max
+
+The absolute max is the fastest the A40 can run the model at that depth. It is computed from the bytes and flops the
+model has to touch, using the same roofline accounting as our own inference engine.
+
+- **Decode:** bytes read per token divided by the A40's measured streaming bandwidth of 587 GB/s (696 GB/s nominal).
+  Each object is counted once:
+  - every served weight except `token_embd`;
+  - the Gated-DeltaNet recurrent and conv states, read and written (105 MB per token on the 9B);
+  - the cache:
+    - for Mallard, the fp8 indexer key of every past token (130 B per layer) plus the 4,096 selected latent records;
+    - for stock Qwen, the f16 K/V of every past token.
+- **Prefill:** for each op family, the larger of flops / peak and bytes / 696 GB/s:
+  - weight GEMMs at the int8 tensor peak (299 TOPS);
+  - attention and indexer scores at the f16 tensor peak (150 TFLOPS);
+  - the indexer is counted at 2 planes, because the exact fp8 scores need two f16 passes on sm_86;
+  - sparse attention over the 4,096 selected keys is counted at 4r + 128 flops per (query, key, head).
+
+The same accounting for stock Qwen on the same card:
+
+| 9B max, tok/s | stock Qwen3.5-9B (f16 KV) | Mallard 9B |
+|---|---|---|
+| tg128 at depth 0 / 8k / 32k / 131k | 107 / 102 / 90 / 60 | 108 / 108 / 107 / 105 |
+| pp512 at depth 0 / 8k / 32k / 131k | 21.5k / 18.6k / 13.3k / 6.2k | 21.2k / 17.1k / 16.3k / 13.9k |
+
+Stock Qwen's limit falls with depth because every token rereads the whole f16 cache, 4.3 GB at 131k. Mallard's limit
+stays nearly flat. With the right kernels, Mallard at 131k can decode up to 1.75x and prefill up to 2.2x faster than
+stock Qwen. Below about 14k tokens of context, a dense f16 attention costs less compute than Mallard's 4,096-key sparse
+attention, so stock Qwen keeps a small prefill edge there.
+
+Stock llama.cpp already runs at 82-87% of stock Qwen's decode limit, so the speedup has to come from this fork's
+kernels.
 
 ## 1. Design
 
