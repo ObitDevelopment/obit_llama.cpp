@@ -44,7 +44,8 @@ llama.cpp on stock Qwen3.5-9B / Qwen3.8-27B.
 - **Speculative decoding:** Qwen's own MTP head works as a draft unchanged: 1.33x on the 9B, 1.80x on the 27B
   ([MALLARD.md section 6.1](MALLARD.md#61-speculative-decoding-with-qwens-mtp-head)).
 - **Memory:** `llama-server -m <gguf>` with nothing else gives the full 262k context and 4 slots, all layers on the
-  GPU: 7.7 GiB for the 9B (a 12 GB card) and 20.3 GiB for the 27B (a 24 GB card), at UD-Q4_K_XL. The 9B cache is
+  GPU: 7.7 GiB for the 9B (a 12 GB card) and 20.3 GiB for the 27B (a 24 GB card), at UD-Q4_K_XL. The 9B at Q8_0
+  also fits a 12 GB card at the full 262k: 11.0 GiB peak with 4 slots and a 100k-token prompt. The 9B cache is
   1.66 GB at 262k (stock Qwen3.5-9B: 8.6 GB).
 - **Backends:** tested on CUDA. Metal, Vulkan, ROCm and SYCL are untested. Flash attention (off for the Mallard
   layers) and context shift are not supported.
