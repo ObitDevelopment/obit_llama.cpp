@@ -349,9 +349,10 @@ static bool mallard_decode_gather() {
     return on;
 }
 
-// Fused decode kernels (on by default; the switch keeps the stock-op path of the decode gather for comparison):
+// Fused decode kernels (on by default; each switch keeps the stock-op path of the decode gather for comparison):
 // LLAMA_MALLARD_FUSED_INDEXER=0  the indexer score + top-k as stock ops (whole-cache f32 cast, mul_mat, ggml_top_k)
-//                                instead of ggml_mallard_indexer_topk, which reads the key cache in place.
+//                                instead of ggml_mallard_indexer_topk, which reads the key cache in place;
+// LLAMA_MALLARD_FUSED_ATTN=0     the gathered read as get_rows + mul_mat + soft_max instead of ggml_mallard_sparse_attn.
 static bool mallard_env_on(const char * name) {
     const char * v = getenv(name);
     return !(v && *v && atoi(v) == 0);
@@ -359,6 +360,11 @@ static bool mallard_env_on(const char * name) {
 
 static bool mallard_fused_indexer() {
     static const bool on = mallard_env_on("LLAMA_MALLARD_FUSED_INDEXER");
+    return on;
+}
+
+static bool mallard_fused_attn() {
+    static const bool on = mallard_env_on("LLAMA_MALLARD_FUSED_ATTN");
     return on;
 }
 
@@ -781,7 +787,17 @@ ggml_tensor * llama_model_mallard::graph::build_layer_attn_mla(
 
     ggml_tensor * o_lat = nullptr;
 
-    if (gather) {
+    if (gather && k_all->type == GGML_TYPE_Q4_1 && s_all->type == GGML_TYPE_F32 && mallard_fused_attn()) {
+        // ------------------------------------------------------------ gathered read in one op (same math, fp32 softmax)
+        const int64_t n_row = k_all->ne[0];                                                  // r + G*rot
+        ggml_tensor * rows_all = ggml_view_2d(ctx0, k_all, n_row, n_kv, k_all->nb[2], 0);   // [r + G*rot, n_kv]
+        ggml_tensor * s2       = ggml_view_2d(ctx0, s_all, G,     n_kv, s_all->nb[2], 0);   // [G, n_kv]
+        ggml_tensor * q_rope_3 = ggml_view_3d(ctx0, q_rope, rot, n_tps, H, q_rope->nb[1], q_rope->nb[2], 0);
+        ggml_tensor * mask_2   = ggml_view_2d(ctx0, kq_mask, n_kv, n_tps, kq_mask->nb[1], 0);
+        ggml_tensor * top_k_2  = ggml_view_2d(ctx0, top_k, n_top_k, n_tps, top_k->nb[1], 0);
+        o_lat = ggml_mallard_sparse_attn(ctx0, q_lat, q_rope_3, rows_all, s2, top_k_2, mask_2, kq_scale); // [r, n_tps, H, 1]
+        cb(o_lat, "o_lat", il);
+    } else if (gather) {
         // ------------------------------------------------------------ gathered read: k selected keys per query row
         const int64_t n_row = k_all->ne[0];                                                  // r + G*rot
         ggml_tensor * rows_all = ggml_view_2d(ctx0, k_all, n_row, n_kv, k_all->nb[2], 0);   // [r + G*rot, n_kv]
@@ -859,8 +875,12 @@ ggml_tensor * llama_model_mallard::graph::build_layer_attn_mla(
 
     // W_uv,g o_lat -> [hd, n_tps, H, ns]
     ggml_tensor * o = ggml_mul_mat(ctx0, layer.wv_b, o_lat);
-    o = ggml_permute(ctx0, o, 0, 2, 1, 3);                    // [hd, H, n_tps, ns]
-    o = ggml_cont_2d(ctx0, o, hd * H, n_tokens);
+    if (n_tps == 1) {
+        o = ggml_reshape_2d(ctx0, o, hd * H, n_tokens);       // [hd, 1, H, ns] is already [hd, H, 1, ns] in memory
+    } else {
+        o = ggml_permute(ctx0, o, 0, 2, 1, 3);                // [hd, H, n_tps, ns]
+        o = ggml_cont_2d(ctx0, o, hd * H, n_tokens);
+    }
     cb(o, "attn_pregate", il);
 
     o = ggml_mul(ctx0, o, ggml_sigmoid(ctx0, gate));

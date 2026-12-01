@@ -216,6 +216,56 @@ On an A40, against the one-shot read:
 - Peak GPU memory at 262k, all layers on the GPU, `-np 1`, default `-ub`, with a 100k-token prompt: 9B 7.6 GiB
   (17.2 at `-ub 256` before), 27B 19.8 GiB (27.5 at `-ub 128` before).
 
+**Fused decode ops.** On the gather path two ggml ops replace the stock-op chains above (CPU reference + CUDA kernels in
+`ggml/src/ggml-cuda/mallard.cu`, both checked by `test-backend-ops`):
+
+- `ggml_mallard_indexer_topk(q_I, k_I cache, mask, k)`: I = sum_j ReLU(q_I,j . k_I) + mask, then the top k cells in
+  ascending cell order. It reads the indexer cache as stored (q8_0, f16 or f32): there is no whole-cache cast, no
+  n_kv-wide score tensor in the graph and no full argsort. Scores are exact fp32 products summed in a fixed order
+  (no TF32); ties, including every ReLU zero, go to the lowest cell, the same rule as the stock-op path. The CUDA
+  top-k is a radix select (11/11/10-bit passes) spread over several CTAs per query row; all query rows of a ubatch
+  (speculative verify, up to 8) share one pass over the keys.
+- `ggml_mallard_sparse_attn(q~, q_rope, cache rows, s, idx, mask, scale)`: the absorbed read over the selected cells
+  in one kernel. It gathers the selected q4_1 rows with cp.async (the next 32-key tile is in flight while one
+  computes), dequantizes the latent straight into f16 tensor-core MMA fragments as hi/lo pairs (x = hi + lo, fp32
+  accumulation: near-fp32 products, relative error ~1e-6 on o_lat), computes the rope term q_rope . kr_g in fp32 from
+  the staged codes, and runs an fp32 online softmax between the two products. The keys are split over CTAs and merged
+  by a small reduce kernel. The output is o_lat [r, n_tps, H], so W_uv stays a mul_mat.
+  A second, factorised read (v2, opt-in) never dequantizes: the q4_1 codes enter the MMAs as exact integers and the
+  block scale d and offset m are applied around the products (q~ . c = sum_b d_b (n_b . q~_b) + m_b sum(q~_b), and
+  o~ = P . c = sum_k (P_k d_k) n_k + sum_k P_k m_k), with the rope term on the same MMAs. It is about 1% faster on the
+  A40 but noisier than the default on long-context rows (§7, item 10), so it stays behind a switch.
+
+`LLAMA_MALLARD_FUSED_INDEXER=0` / `LLAMA_MALLARD_FUSED_ATTN=0` fall back to the stock-op chains (for parity runs).
+`GGML_CUDA_MALLARD_ATTN_V2=1` selects the factorised read (layouts with G rot = 128 or 256).
+`GGML_CUDA_MALLARD_ATTN_F16=1` makes the default read round q~, c and P to f16 once instead of splitting them (o_lat error ~1e-4 relative, which W_uv / W_o grow to ~2e-3 at the attention
+output). `GGML_CUDA_MALLARD_TOPK_COOP=0` launches the top-k without the cooperative-launch guarantee (its CTAs then
+rely on all of them being resident, which the launch size already ensures). `GGML_CUDA_MALLARD_TOPK_CPR` and
+`GGML_CUDA_MALLARD_ATTN_MIN_KEYS` override the CTA split of the top-k and of the read (tuning only).
+
+**Small-kernel fusions (ggml-cuda, decode).** Each is bit-identical to the ops it replaces (same fp32 expressions and
+reduction order; `test-backend-ops` cases `CPY` bf16 round trip, `ROPE_BF16_ROUND`, `MALLARD_KNORM`), and
+`GGML_CUDA_MALLARD_FUSE=0` turns them all off:
+
+- the graph rounds five activations to bf16 per converted layer (`mallard_bf16`, a cast to bf16 and back); each such
+  cast pair is one kernel (`ggml_cuda_cpy_f32_bf16_f32`);
+- a NeoX rope followed by that cast pair is one rope kernel that rounds its output;
+- the k-norm chain (optional bf16 pair, sqr, mean, scale, log, scale, exp, then x * s * w) is one kernel
+  (`ggml_cuda_mallard_knorm`): it writes s and the scaled rope keys.
+
+The CUDA backend also reuses a q8_1 copy of a mat-vec input across consecutive matmuls that read the same unchanged
+activation (Q/K/V-style fan-outs, the gate and up projections), on any model: a small per-context cache keyed by the
+tensor's data pointer, shape and strides, dropped when any node writes over it. The products are identical (the copy
+is the same bytes). `GGML_CUDA_Q8_1_REUSE=0` turns it off. Likewise the first NeoX rope of a graph evaluation stores
+its (cos, sin) per (token, pair) and later ropes with the same positions and parameters (including the fused
+rms_norm -> mul -> rope) read them: this tree computes RoPE angles in double precision (§2), which costs ~4 us per rope
+on the A40's fp64 units, and Mallard runs four ropes per converted layer. Same values, same bits
+(`test-backend-ops -o ROPE_SHARED`); `GGML_CUDA_ROPE_CACHE=0` turns it off. The rotation itself is written with
+explicit fma / mul intrinsics (`rope_rotate` in rope.cu: x0 cos fused with the rounded x1 sin, x0 sin fused with the
+rounded x1 cos), the contraction the compiler chose before. Left implicit, the choice of which product to fuse follows
+the shape of the surrounding code: moving the angle into a helper once flipped it in the fused rms_norm -> mul -> rope
+kernel and changed Mallard's greedy text with every new path off.
+
 ### 1.3 Cache
 
 The cache is a `llama_memory_hybrid_idx` with three parts:
@@ -319,6 +369,11 @@ forces it.
 | `tools/mallard/` | `llama-mallard-logits` (logits at chosen positions, decode-vs-prefill tail, DSA top-k dump, cache-input capture `-cap`), `llama-mallard-cachefmt` + `test_cachefmt.py` (cache quantizers vs the reference packers, CPU / GPU), `parity_tiny.py`, `ud_recipe.py` |
 | `src/models/mallard-fmt.h` | `mallard_fp8emu`, `mallard_bf16` (shared by the graph and `llama-mallard-cachefmt`) |
 | `ggml/src/ggml-cpu/quants.c`, `ggml/src/ggml-cuda/cpy-utils.cuh` | q4_1 cache-write rounding = FORMAT.md §5.1 |
+| `ggml/include/ggml.h`, `ggml/src/ggml.c`, `ggml/src/ggml-cpu/{ops.cpp,ops.h,ggml-cpu.c}`, `ggml/src/ggml-backend-meta.cpp` | ops `GGML_OP_MALLARD_INDEXER_TOPK`, `GGML_OP_MALLARD_SPARSE_ATTN` and their CPU references |
+| `ggml/src/ggml-cuda/mallard.{cu,cuh}`, `ggml/src/ggml-cuda/ggml-cuda.cu` | CUDA kernels for both ops (indexer scores, multi-CTA radix top-k, sparse absorbed read + reduce), the k-norm chain kernel, and the decode fusions' graph matching |
+| `ggml/src/ggml-cuda/cpy.{cu,cuh}`, `ggml/src/ggml-cuda/rope.{cu,cuh}` | fused f32 -> bf16 -> f32 cast pair; rope with the bf16 rounding folded in; the RoPE angle table |
+| `ggml/src/ggml-cuda/{common.cuh,mmvq.cu}` | q8_1 activation reuse across mat-vec products |
+| `tests/test-backend-ops.cpp` | `MALLARD_INDEXER_TOPK` (exact index-set match), `MALLARD_SPARSE_ATTN` cases, bf16 round trip (`CPY`), `ROPE_BF16_ROUND`, `ROPE_SHARED`, `MALLARD_KNORM` |
 | `ggml/src/ggml-cuda/{common.cuh,mmf.cu,solve_tri.cu,binbcast.cu,rope.cu}` | `NVIDIA_TF32_OVERRIDE=0` honoured by cuBLAS and mmf; IEEE division; double-precision RoPE angles |
 
 ## 3. Parity
@@ -645,7 +700,7 @@ A40, UD-Q4_K_XL target, Q8_0 head, greedy, 9 prompts (3 code, 3 prose, 3 tool-ca
        - Against the HF release's prefill, the gathered decode is as close as the whole-cache one: steps
          128-256 at 32k give KL 1.6e-2 for both, the Q4-weights level.
      - **(b) Prefill:** query sub-blocking, or an un-absorbed K/V rebuild into flash attention (~1-2 days).
-     - **(c) Fused indexer:** a 4-head variant of the CUDA lightning-indexer kernel (~1 day).
+     - **(c) Fused indexer and sparse read: done** (§1.2 "Fused decode ops"; speed in §6).
 2. **FP8 indexer keys.** The emulation exists as an opt-in parity mode (`fp8emu`, §1.3). If the real-model G2 rule
    fails, the fix is a 1-byte GGML FP8 E4M3 type (row = 128 codes + fp16 σ = 130 B), which needs set_rows and
    cpy-to-f32 on CPU and CUDA: about 1-2 days.
@@ -693,6 +748,28 @@ A40, UD-Q4_K_XL target, Q8_0 head, greedy, 9 prompts (3 code, 3 prose, 3 tool-ca
    - The release's long-context quality evaluations (RULER, LongBench) are unaffected as measured.
    - What it means in practice: decode-vs-prefill or engine-vs-engine logit checks at long context need several rows
      and a per-window view. A single 32k row can read KL 0.4 with nothing wrong.
+
+10. **Read v1 vs v2 at 131k.** The default sparse read (v1, dequantising) and the factorised one (v2,
+    `GGML_CUDA_MALLARD_ATTN_V2=1`) on 32 decode rows of a 131,080-token stream of llama.cpp docs and source: 8 rows each
+    after 8k, 32k, 64k and 131k, one decode step each, KL vs the stock-op read (fused indexer, chunk 512) of the same
+    build. Floors are the stock read against itself with one thing changed (A40, 9B UD-Q4_K_XL):
+
+    | arm | mean | median | p90 | top-2 rows' share of the mean | mean without them |
+    |---|---|---|---|---|---|
+    | floor: prefill chunk 256 | 0.726 | 4.6e-3 | 1.42 | 75% | 0.19 |
+    | floor: TF32 off | 0.260 | 5.7e-3 | 0.270 | 89% | 0.031 |
+    | v1 (default) | 0.100 | 2.8e-3 | 0.012 | 92% | 8.8e-3 |
+    | v2 | 0.485 | 3.0e-3 | 0.771 | 85% | 0.075 |
+
+    - The means come from 2-3 hypersensitive rows just after 32,768 (item 9): on one copy row v2 reads 6.73 and the
+      floors 3.87 / 5.63, while v1 reads 1.5e-3. Next-token agreement with the reference over the 32 rows: v1 46.9%
+      (= the reference), v2 and both floors 40.6%.
+    - The read's own error is the same for both: at the first attention layer, where every arm sees identical inputs,
+      o_lat vs an fp64 P . c is 7.9e-7 (v1) and 8.9e-7 (v2) relative L2 on all 32 rows, peaked rows included.
+    - Passcode retrieval at 64k and 100k (three depths each): v1, v2 and the stock read all 6/6 per size.
+    - v2 is +0.9 to +1.3% on tg128 (8k / 32k / 131k: 83.67 / 81.57 / 75.08 vs v1 82.58 / 80.68 / 74.44 tok/s,
+      same build and run). That does not pay for v2's wider spread off the sensitive rows (p90, mean without the top
+      two), so v1 is the default.
 
 ### FORMAT.md vs the repo math (noted while porting)
 

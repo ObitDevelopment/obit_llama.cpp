@@ -611,6 +611,28 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
     }
 }
 
+// f32 -> bf16 -> f32 in one pass (a CPY to bf16 whose only consumer is a CPY back to f32): the same conversions
+static __global__ void cpy_f32_bf16_f32_contiguous(const float * x, float * dst, const int64_t ne) {
+    const int64_t i = (int64_t)blockDim.x*blockIdx.x + threadIdx.x;
+
+    if (i >= ne) {
+        return;
+    }
+
+    ggml_cuda_pdl_sync();
+    dst[i] = ggml_cuda_cast<float>(ggml_cuda_cast<nv_bfloat16>(x[i]));
+}
+
+void ggml_cuda_cpy_f32_bf16_f32(ggml_backend_cuda_context & ctx, const ggml_tensor * src, ggml_tensor * dst) {
+    GGML_ASSERT(src->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(src) && ggml_is_contiguous(dst) && ggml_nelements(src) == ggml_nelements(dst));
+    const int64_t ne = ggml_nelements(src);
+    const int64_t num_blocks = (ne + CUDA_CPY_BLOCK_SIZE - 1) / CUDA_CPY_BLOCK_SIZE;
+    GGML_ASSERT(num_blocks <= INT_MAX);
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_CPY_BLOCK_SIZE, 0, ctx.stream());
+    ggml_cuda_kernel_launch(cpy_f32_bf16_f32_contiguous, launch_params, (const float *) src->data, (float *) dst->data, ne);
+}
+
 void ggml_cuda_dup(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     ggml_cuda_cpy(ctx, src0, dst);

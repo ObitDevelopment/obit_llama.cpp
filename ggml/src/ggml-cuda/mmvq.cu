@@ -1355,6 +1355,44 @@ static void mul_mat_vec_q_switch_type(
     }
 }
 
+// The q8_1 copy of src1 for this product: the main stream's cached copy of the same data (same shape and strides) or
+// nullptr. The row q8_1 layout does not depend on src0's type.
+static const char * mmvq_q8_1_cache_find(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const int64_t ne10_padded) {
+    if (!ctx.q8_1_cache_on || ctx.curr_stream_no != 0 || ctx.q8_1_cache_buf == nullptr) {
+        return nullptr;
+    }
+    for (int i = 0; i < ggml_backend_cuda_context::Q8_1_CACHE_N; ++i) {
+        const ggml_backend_cuda_context::q8_1_cache_entry & e = ctx.q8_1_cache[i];
+        if (e.data == (const char *) src1->data && e.data != nullptr && e.ne10_padded == ne10_padded &&
+                memcmp(e.ne, src1->ne, sizeof(e.ne)) == 0 && memcmp(e.nb, src1->nb, sizeof(e.nb)) == 0) {
+            return ctx.q8_1_cache_buf + (size_t) i*ggml_backend_cuda_context::Q8_1_CACHE_BYTES;
+        }
+    }
+    return nullptr;
+}
+
+// a cache slot for the q8_1 copy of src1 about to be quantized (round robin), or nullptr (off / too large)
+static char * mmvq_q8_1_cache_insert(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const int64_t ne10_padded,
+                                     const size_t bytes) {
+    if (!ctx.q8_1_cache_on || ctx.curr_stream_no != 0 || bytes > ggml_backend_cuda_context::Q8_1_CACHE_BYTES) {
+        return nullptr;
+    }
+    if (ctx.q8_1_cache_buf == nullptr) {
+        ggml_cuda_set_device(ctx.device);
+        CUDA_CHECK(cudaMalloc((void **) &ctx.q8_1_cache_buf,
+                              ggml_backend_cuda_context::Q8_1_CACHE_N*ggml_backend_cuda_context::Q8_1_CACHE_BYTES));
+    }
+    const int i = ctx.q8_1_cache_next;
+    ctx.q8_1_cache_next = (i + 1) % ggml_backend_cuda_context::Q8_1_CACHE_N;
+    ggml_backend_cuda_context::q8_1_cache_entry & e = ctx.q8_1_cache[i];
+    e.data        = (const char *) src1->data;
+    e.nbytes      = ggml_nbytes(src1);
+    e.ne10_padded = ne10_padded;
+    memcpy(e.ne, src1->ne, sizeof(e.ne));
+    memcpy(e.nb, src1->nb, sizeof(e.nb));
+    return ctx.q8_1_cache_buf + (size_t) i*ggml_backend_cuda_context::Q8_1_CACHE_BYTES;
+}
+
 void ggml_cuda_mul_mat_vec_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
@@ -1435,12 +1473,19 @@ void ggml_cuda_mul_mat_vec_q(
     }
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
-    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
-    {
+    const size_t  q8_1_bytes  = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
+    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
+    const char * src1_q = mmvq_q8_1_cache_find(ctx, src1, ne10_padded);
+    if (src1_q == nullptr) {
+        char * buf = mmvq_q8_1_cache_insert(ctx, src1, ne10_padded, q8_1_bytes);
+        if (buf == nullptr) {
+            buf = src1_q8_1.alloc(q8_1_bytes);
+        }
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
-        quantize_row_q8_1_cuda(src1_d, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+        quantize_row_q8_1_cuda(src1_d, nullptr, buf, src0->type, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+        src1_q = buf;
     }
 
     const int64_t s01 = src0->nb[1] / ts_src0;
@@ -1466,7 +1511,7 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
 
     mul_mat_vec_q_switch_type(
-        src0->data, src0->type, src1_q8_1.get(), ids_d, fusion_local, dst_d, ne00,
+        src0->data, src0->type, src1_q, ids_d, fusion_local, dst_d, ne00,
         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
