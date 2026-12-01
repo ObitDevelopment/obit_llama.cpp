@@ -238,14 +238,13 @@ On an A40, against the one-shot read:
   accumulation: near-fp32 products, relative error ~1e-6 on o_lat), computes the rope term q_rope . kr_g in fp32 from
   the staged codes, and runs an fp32 online softmax between the two products. The keys are split over CTAs and merged
   by a small reduce kernel. The output is o_lat [r, n_tps, H], so W_uv stays a mul_mat.
-  A second, factorised read (v2, opt-in) never dequantizes: the q4_1 codes enter the MMAs as exact integers and the
-  block scale d and offset m are applied around the products (q~ . c = sum_b d_b (n_b . q~_b) + m_b sum(q~_b), and
-  o~ = P . c = sum_k (P_k d_k) n_k + sum_k P_k m_k), with the rope term on the same MMAs. It is about 1% faster on the
-  A40 but noisier than the default on long-context rows (§7, item 10), so it stays behind a switch.
+
+On CUDA the indexer op needs sm_70+ and the read sm_80+, each within the device's opt-in shared memory per block, in a
+build that has device code for that arch. Where the device holding a layer's cache cannot run an op, the graph builds
+the stock-op chain for it instead (and on other backends).
 
 `LLAMA_MALLARD_FUSED_INDEXER=0` / `LLAMA_MALLARD_FUSED_ATTN=0` fall back to the stock-op chains (for parity runs).
-`GGML_CUDA_MALLARD_ATTN_V2=1` selects the factorised read (layouts with G rot = 128 or 256).
-`GGML_CUDA_MALLARD_ATTN_F16=1` makes the default read round q~, c and P to f16 once instead of splitting them (o_lat error ~1e-4 relative, which W_uv / W_o grow to ~2e-3 at the attention
+`GGML_CUDA_MALLARD_ATTN_F16=1` makes the read round q~, c and P to f16 once instead of splitting them (o_lat error ~1e-4 relative, which W_uv / W_o grow to ~2e-3 at the attention
 output). `GGML_CUDA_MALLARD_TOPK_COOP=0` launches the top-k without the cooperative-launch guarantee (its CTAs then
 rely on all of them being resident, which the launch size already ensures). `GGML_CUDA_MALLARD_TOPK_CPR` and
 `GGML_CUDA_MALLARD_ATTN_MIN_KEYS` override the CTA split of the top-k and of the read (tuning only).
@@ -262,8 +261,9 @@ reduction order; `test-backend-ops` cases `CPY` bf16 round trip, `ROPE_BF16_ROUN
 
 The CUDA backend also reuses a q8_1 copy of a mat-vec input across consecutive matmuls that read the same unchanged
 activation (Q/K/V-style fan-outs, the gate and up projections), on any model: a small per-context cache keyed by the
-tensor's data pointer, shape and strides, dropped when any node writes over it. The products are identical (the copy
-is the same bytes). `GGML_CUDA_Q8_1_REUSE=0` turns it off. Likewise the first NeoX rope of a graph evaluation stores
+tensor's data pointer, shape and strides, dropped when any node writes over it, and only for operands of the graph's
+own nodes (never for backend scratch such as the per-expert copies of the mul_mat_id fallback). The products are
+identical (the copy is the same bytes); the gain is ≈1% of decode on the A40. `GGML_CUDA_Q8_1_REUSE=0` turns it off. Likewise the first NeoX rope of a graph evaluation stores
 its (cos, sin) per (token, pair) and later ropes with the same positions and parameters (including the fused
 rms_norm -> mul -> rope) read them: this tree computes RoPE angles in double precision (§2), which costs ~4 us per rope
 on the A40's fp64 units, and Mallard runs four ropes per converted layer. Same values, same bits
@@ -762,16 +762,17 @@ A40, UD-Q4_K_XL target, Q8_0 head, greedy, 9 prompts (3 code, 3 prose, 3 tool-ca
    - What it means in practice: decode-vs-prefill or engine-vs-engine logit checks at long context need several rows
      and a per-window view. A single 32k row can read KL 0.4 with nothing wrong.
 
-10. **Read v1 vs v2 at 131k.** The default sparse read (v1, dequantising) and the factorised one (v2,
-    `GGML_CUDA_MALLARD_ATTN_V2=1`) on 32 decode rows of a 131,080-token stream of llama.cpp docs and source: 8 rows each
-    after 8k, 32k, 64k and 131k, one decode step each, KL vs the stock-op read (fused indexer, chunk 512) of the same
-    build. Floors are the stock read against itself with one thing changed (A40, 9B UD-Q4_K_XL):
+10. **Sparse read: dequantising (v1, the one shipped) vs factorised (v2, removed) at 131k.** v2 entered the MMAs with
+    the q4_1 codes as exact f16 integers and applied the block scale and offset around the products; it was dropped
+    because its P d operand could overflow f16 for block scales above 16, and it bought little. Measured on 32 decode
+    rows of a 131,080-token stream of llama.cpp docs and source: 8 rows each after 8k, 32k, 64k and 131k, one decode
+    step each, KL vs the stock-op read (fused indexer, chunk 512) of the same build. Floors are the stock read against itself with one thing changed (A40, 9B UD-Q4_K_XL):
 
     | arm | mean | median | p90 | top-2 rows' share of the mean | mean without them |
     |---|---|---|---|---|---|
     | floor: prefill chunk 256 | 0.726 | 4.6e-3 | 1.42 | 75% | 0.19 |
     | floor: TF32 off | 0.260 | 5.7e-3 | 0.270 | 89% | 0.031 |
-    | v1 (default) | 0.100 | 2.8e-3 | 0.012 | 92% | 8.8e-3 |
+    | v1 (shipped) | 0.100 | 2.8e-3 | 0.012 | 92% | 8.8e-3 |
     | v2 | 0.485 | 3.0e-3 | 0.771 | 85% | 0.075 |
 
     - The means come from 2-3 hypersensitive rows just after 32,768 (item 9): on one copy row v2 reads 6.73 and the
@@ -782,7 +783,7 @@ A40, UD-Q4_K_XL target, Q8_0 head, greedy, 9 prompts (3 code, 3 prose, 3 tool-ca
     - Passcode retrieval at 64k and 100k (three depths each): v1, v2 and the stock read all 6/6 per size.
     - v2 is +0.9 to +1.3% on tg128 (8k / 32k / 131k: 83.67 / 81.57 / 75.08 vs v1 82.58 / 80.68 / 74.44 tok/s,
       same build and run). That does not pay for v2's wider spread off the sensitive rows (p90, mean without the top
-      two), so v1 is the default.
+      two), so v1 is the read.
 
 ### FORMAT.md vs the repo math (noted while porting)
 

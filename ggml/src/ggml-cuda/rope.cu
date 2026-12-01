@@ -588,15 +588,16 @@ static void rope_vision_cuda(const T *            x,
 
 // the angle table for a NeoX rope (n_tok tokens at pos, n_dims rotated dims and the given parameters): mode 2 = read
 // it, 1 = compute and write it, 0 = no table (off, too large, or not on the main stream)
-static float2 * rope_cs_get(ggml_backend_cuda_context & ctx, const int32_t * pos, const int n_tok, const int n_dims,
+static float2 * rope_cs_get(ggml_backend_cuda_context & ctx, const ggml_tensor * pos_t, const ggml_tensor * out, const int n_tok, const int n_dims,
         const float freq_base, const float freq_scale, const float ext_factor, const float attn_factor,
         const rope_corr_dims & corr_dims, const float * freq_factors, const bool forward, int & mode) {
     mode = 0;
     const int n_pairs = n_dims/2;
     if (!ctx.rope_cs_on || ctx.curr_stream_no != 0 || n_tok <= 0 || n_pairs <= 0 ||
-            (int64_t) n_tok*n_pairs > ggml_backend_cuda_context::ROPE_CS_PAIRS) {
+            (int64_t) n_tok*n_pairs > ggml_backend_cuda_context::ROPE_CS_PAIRS || !ctx.cache_graph_operands(pos_t, out)) {
         return nullptr;
     }
+    const int32_t * pos = (const int32_t *) pos_t->data;
     ggml_backend_cuda_context::rope_cs_entry key;
     key.pos          = pos;
     key.n_tok        = n_tok;
@@ -740,7 +741,7 @@ void ggml_cuda_op_rope_impl(ggml_backend_cuda_context & ctx,
     int      cs_mode = 0;
     float2 * cs_tab  = nullptr;
     if (is_neox && !is_mrope && !is_vision) {
-        cs_tab = rope_cs_get(ctx, pos, (int) ne02, n_dims, freq_base, freq_scale, ext_factor, attn_factor, corr_dims,
+        cs_tab = rope_cs_get(ctx, dst->src[1], dst, (int) ne02, n_dims, freq_base, freq_scale, ext_factor, attn_factor, corr_dims,
                              freq_factors, forward, cs_mode);
     }
 
@@ -1052,7 +1053,7 @@ void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx,
     int      cs_mode = 0;
     float2 * cs_tab  = nullptr;
     if (is_neox) {
-        cs_tab = rope_cs_get(ctx, pos, (int) x->ne[2], n_dims, freq_base, freq_scale, ext_factor, attn_factor, corr_dims,
+        cs_tab = rope_cs_get(ctx, rope->src[1], rope, (int) x->ne[2], n_dims, freq_base, freq_scale, ext_factor, attn_factor, corr_dims,
                              freq_factors, true, cs_mode);
     }
 

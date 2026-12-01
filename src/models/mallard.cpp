@@ -368,6 +368,18 @@ static bool mallard_fused_attn() {
     return on;
 }
 
+// A fused op is used only if the device holding the cache it reads supports it (on CUDA: sm_70+ for the indexer,
+// sm_80+ for the read, within the device's shared memory). Elsewhere the stock ops run instead of the op moving to the
+// CPU.
+static bool mallard_cache_dev_supports(const ggml_tensor * cache, const ggml_tensor * op) {
+    const ggml_tensor * t = cache->view_src ? cache->view_src : cache;
+    if (t->buffer == nullptr) {
+        return true;
+    }
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
+    return dev == nullptr || ggml_backend_dev_supports_op(dev, op);
+}
+
 ggml_tensor * llama_model_mallard::graph::build_layer_attn_mla(
         llm_graph_input_attn_kv      * inp_attn,
         const llama_kv_cache_context * mctx_idx,
@@ -699,7 +711,13 @@ ggml_tensor * llama_model_mallard::graph::build_layer_attn_mla(
         // stock-op path below up to fp32 summation order (its ties go to the lowest cell too), in cell order
         ggml_tensor * ki_all = mctx_idx->get_k(ctx0, il); // [d_idx, 1, n_kv, 1]
         ggml_tensor * qi4 = ggml_view_4d(ctx0, qi, d_idx, n_idx, n_tps, ns, qi->nb[1], qi->nb[2], qi->nb[2]*n_tps, 0);
-        top_k = ggml_mallard_indexer_topk(ctx0, qi4, ki_all, kq_mask, (int) n_top_k); // [n_top_k, n_tps, 1, 1]
+        ggml_tensor * t = ggml_mallard_indexer_topk(ctx0, qi4, ki_all, kq_mask, (int) n_top_k); // [n_top_k, n_tps, 1, 1]
+        if (mallard_cache_dev_supports(ki_all, t)) {
+            top_k = t;
+        }
+    }
+
+    if (top_k != nullptr) {
         cb(top_k, "top_k", il);
     } else if (sparse) {
         ggml_tensor * ki_all = mctx_idx->get_k(ctx0, il); // [d_idx, 1, n_kv, ns]
@@ -795,7 +813,13 @@ ggml_tensor * llama_model_mallard::graph::build_layer_attn_mla(
         ggml_tensor * q_rope_3 = ggml_view_3d(ctx0, q_rope, rot, n_tps, H, q_rope->nb[1], q_rope->nb[2], 0);
         ggml_tensor * mask_2   = ggml_view_2d(ctx0, kq_mask, n_kv, n_tps, kq_mask->nb[1], 0);
         ggml_tensor * top_k_2  = ggml_view_2d(ctx0, top_k, n_top_k, n_tps, top_k->nb[1], 0);
-        o_lat = ggml_mallard_sparse_attn(ctx0, q_lat, q_rope_3, rows_all, s2, top_k_2, mask_2, kq_scale); // [r, n_tps, H, 1]
+        ggml_tensor * t = ggml_mallard_sparse_attn(ctx0, q_lat, q_rope_3, rows_all, s2, top_k_2, mask_2, kq_scale); // [r, n_tps, H, 1]
+        if (mallard_cache_dev_supports(k_all, t)) {
+            o_lat = t;
+        }
+    }
+
+    if (o_lat != nullptr) {
         cb(o_lat, "o_lat", il);
     } else if (gather) {
         // ------------------------------------------------------------ gathered read: k selected keys per query row

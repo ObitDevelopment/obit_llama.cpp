@@ -1356,9 +1356,10 @@ static void mul_mat_vec_q_switch_type(
 }
 
 // The q8_1 copy of src1 for this product: the main stream's cached copy of the same data (same shape and strides) or
-// nullptr. The row q8_1 layout does not depend on src0's type.
-static const char * mmvq_q8_1_cache_find(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const int64_t ne10_padded) {
-    if (!ctx.q8_1_cache_on || ctx.curr_stream_no != 0 || ctx.q8_1_cache_buf == nullptr) {
+// nullptr. The row q8_1 layout does not depend on src0's type. Only graph operands are cached (cache_graph_operands).
+static const char * mmvq_q8_1_cache_find(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const ggml_tensor * dst,
+                                         const int64_t ne10_padded) {
+    if (!ctx.q8_1_cache_on || ctx.curr_stream_no != 0 || ctx.q8_1_cache_buf == nullptr || !ctx.cache_graph_operands(src1, dst)) {
         return nullptr;
     }
     for (int i = 0; i < ggml_backend_cuda_context::Q8_1_CACHE_N; ++i) {
@@ -1372,9 +1373,10 @@ static const char * mmvq_q8_1_cache_find(ggml_backend_cuda_context & ctx, const 
 }
 
 // a cache slot for the q8_1 copy of src1 about to be quantized (round robin), or nullptr (off / too large)
-static char * mmvq_q8_1_cache_insert(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const int64_t ne10_padded,
-                                     const size_t bytes) {
-    if (!ctx.q8_1_cache_on || ctx.curr_stream_no != 0 || bytes > ggml_backend_cuda_context::Q8_1_CACHE_BYTES) {
+static char * mmvq_q8_1_cache_insert(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const ggml_tensor * dst,
+                                     const int64_t ne10_padded, const size_t bytes) {
+    if (!ctx.q8_1_cache_on || ctx.curr_stream_no != 0 || bytes > ggml_backend_cuda_context::Q8_1_CACHE_BYTES ||
+            !ctx.cache_graph_operands(src1, dst)) {
         return nullptr;
     }
     if (ctx.q8_1_cache_buf == nullptr) {
@@ -1475,9 +1477,9 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
     const size_t  q8_1_bytes  = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
-    const char * src1_q = mmvq_q8_1_cache_find(ctx, src1, ne10_padded);
+    const char * src1_q = mmvq_q8_1_cache_find(ctx, src1, dst, ne10_padded);
     if (src1_q == nullptr) {
-        char * buf = mmvq_q8_1_cache_insert(ctx, src1, ne10_padded, q8_1_bytes);
+        char * buf = mmvq_q8_1_cache_insert(ctx, src1, dst, ne10_padded, q8_1_bytes);
         if (buf == nullptr) {
             buf = src1_q8_1.alloc(q8_1_bytes);
         }

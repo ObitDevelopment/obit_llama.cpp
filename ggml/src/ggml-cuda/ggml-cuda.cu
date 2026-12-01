@@ -3615,6 +3615,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         ggml_tensor * c1 = cgraph->nodes[i + 2];
         const int mode = ((const int32_t *) node->op_params)[2];
         if (mode == GGML_ROPE_TYPE_NEOX && node->type == GGML_TYPE_F32 && node->src[0]->type == GGML_TYPE_F32 &&
+                node->view_src == nullptr && !(node->flags & GGML_TENSOR_FLAG_OUTPUT) && // not in place, not read back
                 ggml_node_has_n_uses(cgraph, i, 1) &&
                 c0->op == GGML_OP_CPY && c0->src[0] == node && c0->type == GGML_TYPE_BF16 && c0->view_src == nullptr &&
                 !(c0->flags & GGML_TENSOR_FLAG_OUTPUT) &&
@@ -4561,6 +4562,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
+                cuda_ctx->cache_nodes   = cgraph->nodes + i;
+                cuda_ctx->cache_n_nodes = std::min(cgraph->n_nodes - i, (int) ggml_backend_cuda_context::CACHE_NODE_WINDOW);
+
                 int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 if (nodes_to_skip != 0) {
@@ -4608,6 +4612,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             }
             cuda_ctx->q8_1_cache_on = false;
             cuda_ctx->rope_cs_on    = false;
+            cuda_ctx->cache_nodes   = nullptr;
+            cuda_ctx->cache_n_nodes = 0;
         }
 
 #ifdef USE_CUDA_GRAPH

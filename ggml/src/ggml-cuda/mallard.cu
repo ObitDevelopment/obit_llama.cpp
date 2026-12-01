@@ -24,6 +24,16 @@
 #include <climits>
 #include <cstdlib>
 
+// Device code by target. The indexer's top-k needs sm_70 (__match_any_sync, acquire / release atomics) and the sparse
+// read sm_80 (cp.async, f16 mma.sync m16n8k16). Other targets (and HIP / MUSA) compile stubs, and
+// ggml_cuda_mallard_*_supported() reports the ops as unsupported there, so the graph keeps the stock ops.
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+#define MALLARD_VOLTA_DEVICE
+#endif
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+#define MALLARD_AMPERE_DEVICE
+#endif
+
 // ================================================================================================ indexer score
 
 static constexpr int MIX_KW   = 128; // threads per score CTA (q8_0: MIX_KW / H keys, else MIX_KW keys)
@@ -139,6 +149,7 @@ static __global__ void __launch_bounds__(MIX_KW) k_mallard_ix_score_q8_0(
         const char * __restrict__ q, const int64_t q_nb1, const int64_t q_nb2, const int n_rows,
         const char * __restrict__ mask, const int64_t m_nb1, const int mask_f16,
         float * __restrict__ scores, unsigned * __restrict__ ws_zero, const int ws_n) {
+#ifdef MALLARD_VOLTA_DEVICE
     constexpr int RB  = D/32*34;      // record bytes
     constexpr int RW  = RB/4;         // record words
     constexpr int SW  = RW | 1;       // padded smem stride
@@ -214,6 +225,9 @@ static __global__ void __launch_bounds__(MIX_KW) k_mallard_ix_score_q8_0(
             default:{ float acc[4] = {}; mix_dot1_q8_0<D, 4>(w, s_qh, H*QLD, acc); mix_store1<H, 4>(acc, nr, hk, valid, rp, key, n_kv, mask, m_nb1, mask_f16, scores); } break;
         }
     }
+#else
+    NO_DEVICE_CODE;
+#endif // MALLARD_VOLTA_DEVICE
 }
 
 // f32 / f16 key caches (the exact and fp8emu parity modes): one thread per key, its row read from global memory
@@ -223,6 +237,7 @@ static __global__ void __launch_bounds__(MIX_KW) k_mallard_ix_score_gen(
         const char * __restrict__ q, const int64_t q_nb1, const int64_t q_nb2, const int n_rows,
         const char * __restrict__ mask, const int64_t m_nb1, const int mask_f16,
         float * __restrict__ scores, unsigned * __restrict__ ws_zero, const int ws_n) {
+#ifdef MALLARD_VOLTA_DEVICE
     extern __shared__ uint32_t mix_smem[];
     float * s_q = reinterpret_cast<float *>(mix_smem);
     mix_zero_ws(ws_zero, ws_n);
@@ -262,6 +277,9 @@ static __global__ void __launch_bounds__(MIX_KW) k_mallard_ix_score_gen(
             scores[(int64_t) (rp + rr)*n_kv + key] = I;
         }
     }
+#else
+    NO_DEVICE_CODE;
+#endif // MALLARD_VOLTA_DEVICE
 }
 
 // ================================================================================================ top-k select
@@ -291,6 +309,7 @@ static __device__ __forceinline__ unsigned mtk_order_key(const float x) {
 
 // barrier of the cpr CTAs of one row; `target` = phase * cpr (a monotone counter)
 static __device__ __forceinline__ void mtk_row_barrier(unsigned * bar, const unsigned target) {
+#ifdef MALLARD_VOLTA_DEVICE
     __syncthreads();
     if (threadIdx.x == 0) {
         asm volatile("red.release.gpu.global.add.u32 [%0], 1;" :: "l"(bar) : "memory");
@@ -303,16 +322,23 @@ static __device__ __forceinline__ void mtk_row_barrier(unsigned * bar, const uns
         }
     }
     __syncthreads();
+#else
+    NO_DEVICE_CODE;
+#endif // MALLARD_VOLTA_DEVICE
 }
 
 // warp-aggregated smem histogram add; every lane of the warp calls it (valid = it has an element)
 static __device__ __forceinline__ void mtk_hist_add(unsigned * sh, const unsigned bin, const bool valid) {
+#ifdef MALLARD_VOLTA_DEVICE
     const unsigned key   = valid ? bin : 0xffffffffu;
     const unsigned peers = __match_any_sync(MTK_FULL, key);
     const int leader = __ffs(peers) - 1;
     if (valid && (int) (threadIdx.x & 31) == leader) {
         atomicAdd(&sh[bin], (unsigned) __popc(peers));
     }
+#else
+    NO_DEVICE_CODE;
+#endif // MALLARD_VOLTA_DEVICE
 }
 
 // block-wide exclusive scan of one u32 per thread; returns the exclusive prefix, *total = the sum
@@ -353,6 +379,7 @@ static __device__ __forceinline__ unsigned mtk_block_excl_scan(const unsigned v,
 // scan a global histogram of nb bins from the top: the bin holding the kk-th largest key, and the keys above it
 static __device__ __forceinline__ void mtk_hist_select(const unsigned * gh, const int nb, const unsigned kk, unsigned * s_warp,
                                                        int * s_bin, unsigned * s_above) {
+#ifdef MALLARD_VOLTA_DEVICE
     const int per = nb / MTK_THREADS; // 4 or 2
     const int top = nb - 1 - (int) threadIdx.x*per;
     unsigned loc[4];
@@ -378,6 +405,9 @@ static __device__ __forceinline__ void mtk_hist_select(const unsigned * gh, cons
         }
     }
     __syncthreads();
+#else
+    NO_DEVICE_CODE;
+#endif // MALLARD_VOLTA_DEVICE
 }
 
 // barrier of the row's CTAs fused with the histogram select: the LAST CTA to arrive scans the histogram, publishes
@@ -386,6 +416,7 @@ static __device__ __forceinline__ void mtk_barrier_select(unsigned * ws, unsigne
                                                           const unsigned phase_sel, const unsigned kk, unsigned * s_warp,
                                                           int * s_bin, unsigned * s_above, unsigned * s_cnt, const int c,
                                                           const int cpr) {
+#ifdef MALLARD_VOLTA_DEVICE
     __syncthreads();
     __shared__ unsigned s_last;
     if (threadIdx.x == 0) {
@@ -422,6 +453,9 @@ static __device__ __forceinline__ void mtk_barrier_select(unsigned * ws, unsigne
     for (int b = c*per + (int) threadIdx.x; b < min(nb, (c + 1)*per); b += MTK_THREADS) {
         gh[b] = 0u;
     }
+#else
+    NO_DEVICE_CODE;
+#endif // MALLARD_VOLTA_DEVICE
 }
 
 // grid (cpr, rows of this launch); row r = row0 + blockIdx.y has n scores at scores + r*ld, its k cells go to out + r*out_ld
@@ -429,6 +463,7 @@ static __global__ void __launch_bounds__(MTK_THREADS) k_mallard_topk(const float
                                                                     const int n, const int kk_, int * __restrict__ out_all,
                                                                     const int64_t out_ld, unsigned * __restrict__ workspace,
                                                                     const int row0, const int cpr) {
+#ifdef MALLARD_VOLTA_DEVICE
     __shared__ unsigned sh[2048];
     __shared__ unsigned s_keys[MTK_CACHE];
     __shared__ unsigned s_warp[MTK_WARPS];
@@ -687,6 +722,9 @@ static __global__ void __launch_bounds__(MTK_THREADS) k_mallard_topk(const float
         run_sel += t_gt + (min(run_eq + t_eq, need) - base_take);
         run_eq  += t_eq;
     }
+#else
+    NO_DEVICE_CODE;
+#endif // MALLARD_VOLTA_DEVICE
 }
 
 struct mallard_topk_dev_info {
@@ -716,10 +754,34 @@ static int mallard_topk_cpr(const int rows, const int n, const int cap) {
 
 // ------------------------------------------------------------------------------------------------ op
 
+// dynamic shared memory of the score kernel for these keys: the q8_0 records of its keys and the padded query rows,
+// or the query rows alone
+static size_t mallard_ix_smem(const ggml_type type, const int D, const int H) {
+    if (type == GGML_TYPE_Q8_0) {
+        return (size_t) (MIX_KW/H)*((D/32*34/4) | 1)*sizeof(uint32_t) + (size_t) MIX_ROWS*H*mix_q_ld(D)*sizeof(float);
+    }
+    return (size_t) MIX_ROWS*H*D*sizeof(float);
+}
+
+// opt in to more than the default 48 KB of dynamic shared memory where a launch needs it (per device, never more than
+// the launch asks for)
+static void mallard_smem_attr(const void * kernel, size_t (&set)[GGML_CUDA_MAX_DEVICES], const size_t smem) {
+    const int dev = ggml_cuda_get_device();
+    if (smem > 48*1024 && smem > set[dev]) {
+        CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem));
+        set[dev] = smem;
+    }
+}
+
 bool ggml_cuda_mallard_indexer_topk_supported(int device, const ggml_tensor * dst) {
     const ggml_tensor * q    = dst->src[0];
     const ggml_tensor * k    = dst->src[1];
     const ggml_tensor * mask = dst->src[2];
+    // NVIDIA sm_70+, in a build that has device code for it (MALLARD_VOLTA_DEVICE)
+    const int cc = ggml_cuda_info().devices[device].cc;
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_VOLTA) {
+        return false;
+    }
     if (mallard_topk_capacity(device) <= 0) {
         return false;
     }
@@ -734,7 +796,8 @@ bool ggml_cuda_mallard_indexer_topk_supported(int device, const ggml_tensor * ds
     if (q->nb[1] % sizeof(float) != 0 || q->nb[2] % sizeof(float) != 0 || mask->nb[1] % ggml_type_size(mask->type) != 0) {
         return false;
     }
-    if ((size_t) MIX_ROWS*H*mix_q_ld((int) D)*sizeof(float) > 48*1024) {
+    if ((size_t) MIX_ROWS*H*mix_q_ld((int) D)*sizeof(float) > 48*1024 ||
+            mallard_ix_smem(k->type, (int) D, (int) H) > ggml_cuda_info().devices[device].smpbo) {
         return false;
     }
     switch (k->type) {
@@ -752,12 +815,8 @@ template <int D, int H>
 static void mallard_ix_score_q8_0_launch(const dim3 grid, const size_t smem, cudaStream_t stream,
         const char * kd, const int64_t k_nb2, const int n_kv, const char * qd, const int64_t q_nb1, const int64_t q_nb2,
         const int n_rows, const char * md, const int64_t m_nb1, const int m_f16, float * scores, unsigned * ws, const int ws_n) {
-    static bool attr_set[GGML_CUDA_MAX_DEVICES] = {};
-    const int dev = ggml_cuda_get_device();
-    if (!attr_set[dev]) {
-        CUDA_CHECK(cudaFuncSetAttribute(k_mallard_ix_score_q8_0<D, H>, cudaFuncAttributeMaxDynamicSharedMemorySize, 96*1024));
-        attr_set[dev] = true;
-    }
+    static size_t attr_set[GGML_CUDA_MAX_DEVICES] = {};
+    mallard_smem_attr((const void *) k_mallard_ix_score_q8_0<D, H>, attr_set, smem);
     k_mallard_ix_score_q8_0<D, H><<<grid, MIX_KW, smem, stream>>>(kd, k_nb2, n_kv, qd, q_nb1, q_nb2, n_rows, md, m_nb1, m_f16, scores, ws, ws_n);
 }
 
@@ -769,7 +828,7 @@ static void mallard_ix_score_launch(const ggml_tensor * q, const ggml_tensor * k
     const int     n_kv   = k->ne[2];
     const int     m_f16  = mask->type == GGML_TYPE_F16;
     const dim3    grid((n_kv + MIX_KW - 1) / MIX_KW);
-    const size_t  smem_q = (size_t) MIX_ROWS*H*D*sizeof(float);
+    const size_t  smem_q = mallard_ix_smem(k->type, D, H);
     const dim3    grid_q8((n_kv + MIX_KW/H - 1) / (MIX_KW/H));
 
     const char * kd = (const char *) k->data;
@@ -777,7 +836,7 @@ static void mallard_ix_score_launch(const ggml_tensor * q, const ggml_tensor * k
     const char * md = (const char *) mask->data;
 
     if (k->type == GGML_TYPE_Q8_0) {
-        const size_t smem = (size_t) (MIX_KW/H)*((D/32*34/4) | 1)*sizeof(uint32_t) + (size_t) MIX_ROWS*H*mix_q_ld(D)*sizeof(float);
+        const size_t smem = mallard_ix_smem(k->type, D, H);
         switch (D) {
             case  64: mallard_ix_score_q8_0_launch< 64, H>(grid_q8, smem, stream, kd, k->nb[2], n_kv, qd, q->nb[1], q->nb[2], n_rows, md, mask->nb[1], m_f16, scores, ws, ws_n); break;
             case 128: mallard_ix_score_q8_0_launch<128, H>(grid_q8, smem, stream, kd, k->nb[2], n_kv, qd, q->nb[1], q->nb[2], n_rows, md, mask->nb[1], m_f16, scores, ws, ws_n); break;
@@ -906,11 +965,15 @@ static __device__ __forceinline__ float msa_q4_val(const uint32_t nib, const flo
 }
 
 static __device__ __forceinline__ void msa_mma16816(float c[4], const uint32_t a[4], const uint32_t b0, const uint32_t b1) {
+#ifdef MALLARD_AMPERE_DEVICE
     asm volatile(
         "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
         "{%0,%1,%2,%3};\n"
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+    NO_DEVICE_CODE;
+#endif // MALLARD_AMPERE_DEVICE
 }
 
 // two consecutive latent elements (kp, kp + 1 of half block hi of block b) of one key as an f16 pair
@@ -975,18 +1038,30 @@ static constexpr int MSA_PT_LD    = MSA_KT + 8;  // P row stride (elements): con
 static constexpr int MSA_HPER_MAX = 8;           // heads per rope work item
 
 static __device__ __forceinline__ void msa_cp_async16(void * dst, const void * src, const bool valid) {
+#ifdef MALLARD_AMPERE_DEVICE
     const unsigned saddr = static_cast<unsigned>(__cvta_generic_to_shared(dst));
     const int n = valid ? 16 : 0; // 0: zero fill
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(saddr), "l"(src), "r"(n));
+#else
+    NO_DEVICE_CODE;
+#endif // MALLARD_AMPERE_DEVICE
 }
 
 static __device__ __forceinline__ void msa_cp_async_commit() {
+#ifdef MALLARD_AMPERE_DEVICE
     asm volatile("cp.async.commit_group;\n" ::);
+#else
+    NO_DEVICE_CODE;
+#endif // MALLARD_AMPERE_DEVICE
 }
 
 template <int N>
 static __device__ __forceinline__ void msa_cp_async_wait() {
+#ifdef MALLARD_AMPERE_DEVICE
     asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
+#else
+    NO_DEVICE_CODE;
+#endif // MALLARD_AMPERE_DEVICE
 }
 
 struct msa_smem {
@@ -1032,6 +1107,7 @@ static constexpr float MSA_PSCALE = 4096.0f;
 
 template <int TPW, int NT, bool EX>
 static __global__ void __launch_bounds__(MSA_THREADS, 1) k_mallard_sparse_attn(const mallard_attn_args a) {
+#ifdef MALLARD_AMPERE_DEVICE
     constexpr bool QLO = EX && TPW*NT <= 16;
     extern __shared__ __align__(16) uint8_t msa_sm[];
     const int row = blockIdx.y, split = blockIdx.x;
@@ -1464,468 +1540,15 @@ static __global__ void __launch_bounds__(MSA_THREADS, 1) k_mallard_sparse_attn(c
         a.part_ml[(part_base + h)*2 + 0] = s_m[h];
         a.part_ml[(part_base + h)*2 + 1] = s_l[h];
     }
-}
-
-// ------------------------------------------------------------------------------------------------ read v2 (factorised)
-// The q4_1 codes enter the MMAs as exact f16 integers and the block scales are applied around the products:
-//   scores  q~ . c_k = sum_t d_kt (n_kt . q~_t) + m_kt sum(q~_t)          (t: 16-lane half block; keys as M)
-//   o~      sum_k P_k c_k = sum_k (P_k d_kt) n_kt + sum_k P_k m_kt        (latent as M; B = P d per half block, and
-//                                                                          the m term as an MMA with the tiles' m as rows)
-// q~, the rope queries, P and P d are hi/lo f16 pairs, so every product is exact up to the dropped lo.lo term
-// (~2^-22) and the error is fp32 accumulation. The rope dots are MMAs too: each warp owns latent half blocks and rope
-// half blocks (B = the head's rope query where its group owns the block, else 0); a warp's latent part is scaled by
-// s_g before its rope part is added, and the 8 warp partials are summed in a fixed order by the softmax.
-
-static constexpr int MSA2_TPR_MAX = 2; // rope half blocks per warp (G rot = 128 or 256)
-
-struct msa2_smem {
-    int    rec_ld, npad, pld, n_tq;
-    size_t off_rec, off_part, off_pt, off_q, off_m, off_l, off_alpha, off_slot, off_sg, off_mv, total;
-};
-
-static __host__ __device__ inline msa2_smem msa2_layout(const int rec_bytes, const int r, const int G, const int rot, const int nt) {
-    msa2_smem s;
-    s.rec_ld = (rec_bytes/16) % 2 == 0 ? rec_bytes + 16 : rec_bytes;
-    s.npad   = nt*8;
-    s.pld    = s.npad + 2;
-    s.n_tq   = (r + G*rot)/16;
-    size_t o = 0;
-    s.off_rec   = o; o = msa_align16(o + (size_t) MSA_STAGES*MSA_KT*s.rec_ld);
-    s.off_part  = o; o = msa_align16(o + (size_t) MSA_WARPS*MSA_KT*s.pld*4);
-    s.off_pt    = o; o = msa_align16(o + (size_t) s.npad*MSA_PT_LD*4);
-    s.off_q     = o; o = msa_align16(o + (size_t) s.n_tq*s.npad*4);
-    s.off_m     = o; o = msa_align16(o + (size_t) s.npad*4);
-    s.off_l     = o; o = msa_align16(o + (size_t) s.npad*4);
-    s.off_alpha = o; o = msa_align16(o + (size_t) s.npad*4);
-    s.off_slot  = o; o = msa_align16(o + (size_t) MSA_STAGES*MSA_KT*4);
-    s.off_sg    = o; o = msa_align16(o + (size_t) MSA_STAGES*MSA_KT*G*4);
-    s.off_mv    = o; o = msa_align16(o + (size_t) MSA_STAGES*MSA_KT*4);
-    s.total = o;
-    return s;
-}
-
-// the (hi ? high : low) nibbles of bytes 0 and 2 of x as an exact f16 pair
-static __device__ __forceinline__ uint32_t msa2_nib_h2(const uint32_t x, const int hi) {
-    const uint32_t v = ((x >> (4*hi)) & 0x000f000fu) | 0x64006400u; // 1024 + n
-    const __half2 h = __hsub2(*reinterpret_cast<const __half2 *>(&v), __half2half2(__ushort_as_half(0x6400u)));
-    return *reinterpret_cast<const uint32_t *>(&h);
-}
-
-// scores of keys (gid, gid + 8) against one half block: blkA / blkB = the keys' q4_1 blocks, B = (qh + ql) per head
-// tile, sq = the tile's query sums per head
-template <int NT, bool LO>
-static __device__ __forceinline__ void msa2_score_tile(float (&sc)[NT][4], const uint8_t * blkA, const uint8_t * blkB,
-        const int hi, const int t4, const uint32_t (&qh)[NT][2], const uint32_t (&ql)[NT][2], const float * sq) {
-    const uint32_t dmA = *reinterpret_cast<const uint32_t *>(blkA);
-    const uint32_t dmB = *reinterpret_cast<const uint32_t *>(blkB);
-    const float dA = msa_half_bits(dmA), mA = msa_half_bits(dmA >> 16);
-    const float dB = msa_half_bits(dmB), mB = msa_half_bits(dmB >> 16);
-    uint32_t af[4];
-    af[0] = msa2_nib_h2(__byte_perm(*reinterpret_cast<const uint16_t *>(blkA +  4 + 2*t4), 0u, 0x4140), hi);
-    af[1] = msa2_nib_h2(__byte_perm(*reinterpret_cast<const uint16_t *>(blkB +  4 + 2*t4), 0u, 0x4140), hi);
-    af[2] = msa2_nib_h2(__byte_perm(*reinterpret_cast<const uint16_t *>(blkA + 12 + 2*t4), 0u, 0x4140), hi);
-    af[3] = msa2_nib_h2(__byte_perm(*reinterpret_cast<const uint16_t *>(blkB + 12 + 2*t4), 0u, 0x4140), hi);
-#pragma unroll
-    for (int nt = 0; nt < NT; ++nt) {
-        float c[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-        msa_mma16816(c, af, qh[nt][0], qh[nt][1]);
-        if constexpr (LO) {
-            msa_mma16816(c, af, ql[nt][0], ql[nt][1]);
-        }
-        const float2 Q = *reinterpret_cast<const float2 *>(sq + nt*8 + 2*t4);
-        sc[nt][0] = __fmaf_rn(dA, c[0], __fmaf_rn(mA, Q.x, sc[nt][0]));
-        sc[nt][1] = __fmaf_rn(dA, c[1], __fmaf_rn(mA, Q.y, sc[nt][1]));
-        sc[nt][2] = __fmaf_rn(dB, c[2], __fmaf_rn(mB, Q.x, sc[nt][2]));
-        sc[nt][3] = __fmaf_rn(dB, c[3], __fmaf_rn(mB, Q.y, sc[nt][3]));
-    }
-}
-
-// grid (n_splits, n_rows); TPW latent half blocks per warp (r / 128), NT head tiles of 8
-template <int TPW, int NT>
-static __global__ void __launch_bounds__(MSA_THREADS, 1) k_mallard_sparse_attn2(const mallard_attn_args a) {
-    constexpr bool QLO = TPW*NT <= 16; // q~ lo halves in registers
-    extern __shared__ __align__(16) uint8_t msa_sm[];
-    const int row = blockIdx.y, split = blockIdx.x;
-    const int H = a.H, G = a.G, rot = a.rot, r = a.r;
-    const int hpg = H / G;
-    const int tpr = G*rot/128;
-    const msa2_smem L = msa2_layout((r + G*rot)/32*MSA_Q4, r, G, rot, NT);
-    uint8_t * s_rec   = msa_sm + L.off_rec;
-    float   * s_part  = reinterpret_cast<float *>(msa_sm + L.off_part);
-    float   * s_ptf   = reinterpret_cast<float *>(msa_sm + L.off_pt);   // P * MSA_PSCALE
-    float   * s_q     = reinterpret_cast<float *>(msa_sm + L.off_q);    // [half block][head]: query sums
-    float   * s_m     = reinterpret_cast<float *>(msa_sm + L.off_m);
-    float   * s_l     = reinterpret_cast<float *>(msa_sm + L.off_l);
-    float   * s_alpha = reinterpret_cast<float *>(msa_sm + L.off_alpha);
-    int     * s_slot  = reinterpret_cast<int *>(msa_sm + L.off_slot);
-    float   * s_sg    = reinterpret_cast<float *>(msa_sm + L.off_sg);
-    float   * s_mv    = reinterpret_cast<float *>(msa_sm + L.off_mv);
-
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const int gid = lane >> 2, t4 = lane & 3;
-    const int k_begin = split*a.keys_per_split;
-    const int k_end   = min(a.n_keys, k_begin + a.keys_per_split);
-    const int npad    = L.npad;
-    const int pld     = L.pld;
-    const int rld     = L.rec_ld;
-    const long long part_base = (static_cast<long long>(row)*a.n_splits + split)*H;
-
-    if (k_begin >= k_end) {
-        for (int h = tid; h < H; h += MSA_THREADS) {
-            a.part_ml[(part_base + h)*2 + 0] = -INFINITY;
-            a.part_ml[(part_base + h)*2 + 1] = 0.0f;
-        }
-        return;
-    }
-
-    const int32_t * kidx = a.idx + row*a.idx_ld;
-    const char    * mrow = a.mask + row*a.m_nb1;
-    const int nvec    = (r + G*rot)/32*MSA_Q4/16; // 16-B chunks per record
-    const int nlt     = r/16;                  // latent half blocks
-    const float scale = a.scale;
-    const int n_tiles = (k_end - k_begin + MSA_KT - 1) / MSA_KT;
-
-    auto key_cell = [&](const int tile) -> int {
-        const int j = k_begin + tile*MSA_KT + tid;
-        return tile < n_tiles && j < k_end ? kidx[j] : -1;
-    };
-    auto load_meta = [&](const int cell, float & mv, float (&sg)[MSA_MAX_G]) {
-        mv = -INFINITY;
-#pragma unroll
-        for (int g = 0; g < MSA_MAX_G; ++g) {
-            sg[g] = 0.0f;
-        }
-        if (cell >= 0) {
-            mv = a.mask_f16 ? __half2float(reinterpret_cast<const half *>(mrow)[cell]) : reinterpret_cast<const float *>(mrow)[cell];
-            const float * sp = reinterpret_cast<const float *>(a.s + static_cast<long long>(cell)*a.s_nb1);
-#pragma unroll
-            for (int g = 0; g < MSA_MAX_G; ++g) {
-                if (g < G) {
-                    sg[g] = sp[g];
-                }
-            }
-        }
-    };
-    auto store_meta = [&](const int buf, const float mv, const float (&sg)[MSA_MAX_G]) {
-        s_mv[buf*MSA_KT + tid] = mv;
-#pragma unroll
-        for (int g = 0; g < MSA_MAX_G; ++g) {
-            if (g < G) {
-                s_sg[(buf*MSA_KT + tid)*G + g] = sg[g];
-            }
-        }
-    };
-    auto issue_rows = [&](const int buf) {
-        uint8_t   * dst   = s_rec + static_cast<size_t>(buf)*MSA_KT*rld;
-        const int * slots = s_slot + buf*MSA_KT;
-        for (int v = tid; v < MSA_KT*nvec; v += MSA_THREADS) {
-            const int kk = v / nvec, c = v - kk*nvec;
-            const int slot = slots[kk];
-            const char * src = slot >= 0 ? a.kv + static_cast<long long>(slot)*a.kv_nb1 + c*16 : a.kv;
-            msa_cp_async16(dst + static_cast<size_t>(kk)*rld + c*16, src, slot >= 0);
-        }
-        msa_cp_async_commit();
-    };
-
-    // ---- prologue: tile 0's rows in flight while the query side is staged
-    int cell_next = -1;
-    int cell0     = -1;
-    if (tid < MSA_KT) {
-        cell0 = key_cell(0);
-        s_slot[tid] = cell0;
-        cell_next = key_cell(1);
-    }
-    __syncthreads();
-    issue_rows(0);
-    if (tid < MSA_KT) {
-        float mv, sg[MSA_MAX_G];
-        load_meta(cell0, mv, sg);
-        store_meta(0, mv, sg);
-    }
-    for (int h = tid; h < npad; h += MSA_THREADS) {
-        s_m[h]     = -INFINITY;
-        s_l[h]     = 0.0f;
-        s_alpha[h] = 1.0f;
-    }
-
-    // B fragments (hi / lo f16) of this warp's latent half blocks t = warp TPW + tt and rope half blocks
-    // nlt + warp tpr + i: b0 = (k 2 t4, 2 t4 + 1), b1 = (k 2 t4 + 8, + 9), n = head nt * 8 + gid. The half block sums
-    // of each head's query go to s_q (the 4 t4 lanes of a head hold the 16 values).
-    uint32_t qb[TPW][NT][2], qbl[TPW][NT][2];
-    uint32_t rqb[MSA2_TPR_MAX][NT][2], rqbl[MSA2_TPR_MAX][NT][2];
-    auto stage_b = [&](const float * qp, const bool use, const int t, uint32_t (&hb)[2], uint32_t (&lb)[2], const int h) {
-        float v[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-        if (use) {
-            v[0] = qp[2*t4];
-            v[1] = qp[2*t4 + 1];
-            v[2] = qp[2*t4 + 8];
-            v[3] = qp[2*t4 + 9];
-        }
-        msa_split_h2(v[0], v[1], hb[0], lb[0]);
-        msa_split_h2(v[2], v[3], hb[1], lb[1]);
-        float sum = __fadd_rn(__fadd_rn(v[0], v[1]), __fadd_rn(v[2], v[3]));
-        sum = __fadd_rn(sum, __shfl_xor_sync(0xffffffffu, sum, 1));
-        sum = __fadd_rn(sum, __shfl_xor_sync(0xffffffffu, sum, 2));
-        if (t4 == 0 && h < npad) {
-            s_q[t*npad + h] = sum;
-        }
-    };
-#pragma unroll
-    for (int tt = 0; tt < TPW; ++tt) {
-        const int t = warp*TPW + tt;
-#pragma unroll
-        for (int nt = 0; nt < NT; ++nt) {
-            const int h = nt*8 + gid;
-            const float * qh = h < H ? reinterpret_cast<const float *>(a.q_lat + row*a.ql_nb1 + h*a.ql_nb2) + t*16 : nullptr;
-            stage_b(qh, h < H, t, qb[tt][nt], qbl[tt][nt], h);
-        }
-    }
-#pragma unroll
-    for (int i = 0; i < MSA2_TPR_MAX; ++i) {
-        const int tr = warp*tpr + i;           // rope half block
-        const int g  = tr*16/rot, j0 = tr*16 - g*rot;
-#pragma unroll
-        for (int nt = 0; nt < NT; ++nt) {
-            const int h = nt*8 + gid;
-            const bool use = i < tpr && h < H && h/hpg == g;
-            const float * qr = use ? reinterpret_cast<const float *>(a.q_rope + row*a.qr_nb1 + h*a.qr_nb2) + j0 : nullptr;
-            if (i < tpr) {
-                stage_b(qr, use, nlt + tr, rqb[i][nt], rqbl[i][nt], h);
-            } else {
-                rqb[i][nt][0] = rqb[i][nt][1] = rqbl[i][nt][0] = rqbl[i][nt][1] = 0u;
-            }
-        }
-    }
-
-    float acc[TPW][NT][4];
-    float macc[NT][4]; // the m term: rows = this warp's half blocks (gid < TPW), cols = heads
-#pragma unroll
-    for (int nt = 0; nt < NT; ++nt) {
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            macc[nt][i] = 0.0f;
-#pragma unroll
-            for (int tt = 0; tt < TPW; ++tt) {
-                acc[tt][nt][i] = 0.0f;
-            }
-        }
-    }
-
-    for (int it = 0; it < n_tiles; ++it) {
-        const int  cb   = it & 1, nb = cb ^ 1;
-        const bool more = it + 1 < n_tiles;
-
-        // ---- S1: the next tile's cells (its buffer's previous readers are done)
-        int cell_n = -1;
-        if (tid < MSA_KT && more) {
-            cell_n = cell_next;
-            s_slot[nb*MSA_KT + tid] = cell_n;
-            cell_next = key_cell(it + 2);
-        }
-        __syncthreads();
-        if (more) {
-            issue_rows(nb);
-            msa_cp_async_wait<1>();
-        } else {
-            msa_cp_async_wait<0>();
-        }
-        float mv_n = -INFINITY, sg_n[MSA_MAX_G] = {};
-        if (tid < MSA_KT && more) {
-            load_meta(cell_n, mv_n, sg_n);
-        }
-        __syncthreads(); // ---- S2: tile it is in shared memory
-
-        const uint8_t * recs = s_rec + static_cast<size_t>(cb)*MSA_KT*rld;
-
-        // ---- this warp's score partials: s_g (latent) + rope, keys as M
-#pragma unroll
-        for (int km = 0; km < MSA_KT/16; ++km) {
-            const int kA = km*16 + gid;
-            const uint8_t * recA = recs + static_cast<size_t>(kA)*rld;
-            const uint8_t * recB = recA + static_cast<size_t>(8)*rld;
-            float sc[NT][4];
-#pragma unroll
-            for (int nt = 0; nt < NT; ++nt) {
-#pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    sc[nt][i] = 0.0f;
-                }
-            }
-#pragma unroll
-            for (int tt = 0; tt < TPW; ++tt) {
-                const int t = warp*TPW + tt;
-                const int bo = (t >> 1)*MSA_Q4;
-                msa2_score_tile<NT, QLO>(sc, recA + bo, recB + bo, t & 1, t4, qb[tt], qbl[tt], s_q + t*npad);
-            }
-            const float * sgA = s_sg + (cb*MSA_KT + kA)*G;
-            const float * sgB = sgA + 8*G;
-#pragma unroll
-            for (int nt = 0; nt < NT; ++nt) {
-                const int g0 = min(nt*8 + 2*t4,     H - 1)/hpg;
-                const int g1 = min(nt*8 + 2*t4 + 1, H - 1)/hpg;
-                sc[nt][0] = __fmul_rn(sc[nt][0], sgA[g0]);
-                sc[nt][1] = __fmul_rn(sc[nt][1], sgA[g1]);
-                sc[nt][2] = __fmul_rn(sc[nt][2], sgB[g0]);
-                sc[nt][3] = __fmul_rn(sc[nt][3], sgB[g1]);
-            }
-#pragma unroll
-            for (int i = 0; i < MSA2_TPR_MAX; ++i) {
-                if (i < tpr) {
-                    const int t = nlt + warp*tpr + i;
-                    const int bo = (t >> 1)*MSA_Q4;
-                    msa2_score_tile<NT, true>(sc, recA + bo, recB + bo, t & 1, t4, rqb[i], rqbl[i], s_q + t*npad);
-                }
-            }
-            float * part = s_part + static_cast<size_t>(warp)*MSA_KT*pld;
-#pragma unroll
-            for (int nt = 0; nt < NT; ++nt) {
-                const int h0 = nt*8 + 2*t4;
-                *reinterpret_cast<float2 *>(part + kA*pld + h0)       = make_float2(sc[nt][0], sc[nt][1]);
-                *reinterpret_cast<float2 *>(part + (kA + 8)*pld + h0) = make_float2(sc[nt][2], sc[nt][3]);
-            }
-        }
-        if (tid < MSA_KT && more) {
-            store_meta(nb, mv_n, sg_n);
-        }
-        __syncthreads(); // ---- S3
-
-        // ---- logits (the 8 warp partials in order, scale, mask) and the online softmax: warp per head, lane per key
-        for (int h = warp; h < npad; h += MSA_WARPS) {
-            float x = -INFINITY;
-            if (h < H) {
-                float sum = 0.0f;
-#pragma unroll
-                for (int w2 = 0; w2 < MSA_WARPS; ++w2) {
-                    sum = __fadd_rn(sum, s_part[(w2*MSA_KT + lane)*pld + h]);
-                }
-                x = __fadd_rn(__fmul_rn(sum, scale), s_mv[cb*MSA_KT + lane]);
-            }
-            const float tmax = msa_warp_max(x);
-            const float mo   = s_m[h];
-            const float mn   = fmaxf(mo, tmax);
-            float alpha = 1.0f, p = 0.0f;
-            if (mn != -INFINITY) {
-                alpha = expf(mo - mn);
-                p     = expf(x - mn);
-            }
-            s_ptf[h*MSA_PT_LD + lane] = __fmul_rn(p, MSA_PSCALE);
-            const float ps = msa_warp_sum(p);
-            if (lane == 0) {
-                s_l[h]     = __fadd_rn(__fmul_rn(s_l[h], alpha), ps);
-                s_m[h]     = mn;
-                s_alpha[h] = alpha;
-            }
-        }
-        __syncthreads(); // ---- S4
-
-        // ---- o~^T[slice, head] = alpha o~^T + n^T (P d) and the m term, latent as M, keys as K
-#pragma unroll
-        for (int nt = 0; nt < NT; ++nt) {
-            const float al0 = s_alpha[nt*8 + 2*t4], al1 = s_alpha[nt*8 + 2*t4 + 1];
-            macc[nt][0] *= al0;
-            macc[nt][1] *= al1;
-            macc[nt][2] *= al0;
-            macc[nt][3] *= al1;
-#pragma unroll
-            for (int tt = 0; tt < TPW; ++tt) {
-                acc[tt][nt][0] *= al0;
-                acc[tt][nt][1] *= al1;
-                acc[tt][nt][2] *= al0;
-                acc[tt][nt][3] *= al1;
-            }
-        }
-#pragma unroll
-        for (int ks = 0; ks < MSA_KT/16; ++ks) {
-            const int kb = ks*16 + 2*t4;
-            float    pf[NT][4];
-            uint32_t bf[NT][2], bfl[NT][2];
-#pragma unroll
-            for (int nt = 0; nt < NT; ++nt) {
-                const float * pr = s_ptf + (nt*8 + gid)*MSA_PT_LD;
-                const float2 p0 = *reinterpret_cast<const float2 *>(pr + kb);
-                const float2 p8 = *reinterpret_cast<const float2 *>(pr + kb + 8);
-                pf[nt][0] = p0.x; pf[nt][1] = p0.y; pf[nt][2] = p8.x; pf[nt][3] = p8.y;
-                msa_split_h2(p0.x, p0.y, bf[nt][0], bfl[nt][0]);
-                msa_split_h2(p8.x, p8.y, bf[nt][1], bfl[nt][1]);
-            }
-            const uint8_t * r0 = recs + static_cast<size_t>(kb)*rld;
-            const uint8_t * r1 = r0 + rld;
-            const uint8_t * r8 = r0 + static_cast<size_t>(8)*rld;
-            const uint8_t * r9 = r8 + rld;
-
-            // m term: A rows = this warp's half blocks (the block's m of keys kb, kb + 1 | kb + 8, kb + 9; exact f16)
-            uint32_t am[4] = { 0u, 0u, 0u, 0u };
-            if (gid < TPW) {
-                const int mo = ((warp*TPW + gid) >> 1)*MSA_Q4 + 2;
-                am[0] = __byte_perm(*reinterpret_cast<const uint16_t *>(r0 + mo), *reinterpret_cast<const uint16_t *>(r1 + mo), 0x5410);
-                am[2] = __byte_perm(*reinterpret_cast<const uint16_t *>(r8 + mo), *reinterpret_cast<const uint16_t *>(r9 + mo), 0x5410);
-            }
-#pragma unroll
-            for (int nt = 0; nt < NT; ++nt) {
-                msa_mma16816(macc[nt], am, bf[nt][0],  bf[nt][1]);
-                msa_mma16816(macc[nt], am, bfl[nt][0], bfl[nt][1]);
-            }
-
-#pragma unroll
-            for (int tt = 0; tt < TPW; ++tt) {
-                const int t  = warp*TPW + tt;
-                const int hi = t & 1;
-                const int bo = (t >> 1)*MSA_Q4;
-                const float d0 = __half2float(*reinterpret_cast<const __half *>(r0 + bo));
-                const float d1 = __half2float(*reinterpret_cast<const __half *>(r1 + bo));
-                const float d8 = __half2float(*reinterpret_cast<const __half *>(r8 + bo));
-                const float d9 = __half2float(*reinterpret_cast<const __half *>(r9 + bo));
-                const uint8_t * c0 = r0 + bo + 4;
-                const uint8_t * c1 = r1 + bo + 4;
-                const uint8_t * c8 = r8 + bo + 4;
-                const uint8_t * c9 = r9 + bo + 4;
-                uint32_t af[4];
-                af[0] = msa2_nib_h2(__byte_perm(c0[gid],     c1[gid],     0x5410), hi);
-                af[1] = msa2_nib_h2(__byte_perm(c0[gid + 8], c1[gid + 8], 0x5410), hi);
-                af[2] = msa2_nib_h2(__byte_perm(c8[gid],     c9[gid],     0x5410), hi);
-                af[3] = msa2_nib_h2(__byte_perm(c8[gid + 8], c9[gid + 8], 0x5410), hi);
-#pragma unroll
-                for (int nt = 0; nt < NT; ++nt) {
-                    uint32_t bh[2], bl[2];
-                    msa_split_h2(__fmul_rn(pf[nt][0], d0), __fmul_rn(pf[nt][1], d1), bh[0], bl[0]);
-                    msa_split_h2(__fmul_rn(pf[nt][2], d8), __fmul_rn(pf[nt][3], d9), bh[1], bl[1]);
-                    msa_mma16816(acc[tt][nt], af, bh[0], bh[1]);
-                    msa_mma16816(acc[tt][nt], af, bl[0], bl[1]);
-                }
-            }
-        }
-    }
-
-    // ---- unnormalised partials: rows = latent lanes 16 t + gid (+ 8), cols = heads nt * 8 + 2 t4 (+ 1); the m term of
-    // half block tt is in lane tt * 4 + t4
-    float * po = a.part_o + part_base*r;
-#pragma unroll
-    for (int nt = 0; nt < NT; ++nt) {
-        const int h0 = nt*8 + 2*t4;
-#pragma unroll
-        for (int tt = 0; tt < TPW; ++tt) {
-            const float m0 = __shfl_sync(0xffffffffu, macc[nt][0], tt*4 + t4);
-            const float m1 = __shfl_sync(0xffffffffu, macc[nt][1], tt*4 + t4);
-            const int ri = (warp*TPW + tt)*16 + gid;
-            if (h0 < H) {
-                po[static_cast<long long>(h0)*r + ri]     = __fmul_rn(__fadd_rn(acc[tt][nt][0], m0), 1.0f/MSA_PSCALE);
-                po[static_cast<long long>(h0)*r + ri + 8] = __fmul_rn(__fadd_rn(acc[tt][nt][2], m0), 1.0f/MSA_PSCALE);
-            }
-            if (h0 + 1 < H) {
-                po[static_cast<long long>(h0 + 1)*r + ri]     = __fmul_rn(__fadd_rn(acc[tt][nt][1], m1), 1.0f/MSA_PSCALE);
-                po[static_cast<long long>(h0 + 1)*r + ri + 8] = __fmul_rn(__fadd_rn(acc[tt][nt][3], m1), 1.0f/MSA_PSCALE);
-            }
-        }
-    }
-    for (int h = tid; h < H; h += MSA_THREADS) {
-        a.part_ml[(part_base + h)*2 + 0] = s_m[h];
-        a.part_ml[(part_base + h)*2 + 1] = s_l[h];
-    }
+#else
+    NO_DEVICE_CODE;
+#endif // MALLARD_AMPERE_DEVICE
 }
 
 // grid (n_rows, H, ceil(r / 256)): exp-weighted merge of the split partials (thread s < n_splits loads split s's
 // (m, l); the weights are reduced in a fixed order)
 static __global__ void __launch_bounds__(256) k_mallard_sparse_attn_reduce(const mallard_attn_args a) {
+#ifdef MALLARD_AMPERE_DEVICE
     __shared__ float s_w[MSA_MAX_SPLITS];
     __shared__ float s_l[MSA_MAX_SPLITS];
     __shared__ float s_red[8];
@@ -1983,10 +1606,17 @@ static __global__ void __launch_bounds__(256) k_mallard_sparse_attn_reduce(const
         acc = w != 0.0f ? __fmaf_rn(w, v, acc) : acc;
     }
     a.out[(static_cast<long long>(h)*a.n_rows + row)*r + i] = __fmul_rn(acc, inv);
+#else
+    NO_DEVICE_CODE;
+#endif // MALLARD_AMPERE_DEVICE
 }
 
 bool ggml_cuda_mallard_sparse_attn_supported(int device, const ggml_tensor * dst) {
-    GGML_UNUSED(device);
+    // NVIDIA sm_80+ (cp.async, f16 mma.sync m16n8k16), in a build that has device code for it (MALLARD_AMPERE_DEVICE)
+    const int cc = ggml_cuda_info().devices[device].cc;
+    if (!ampere_mma_available(cc) || !cp_async_available(cc)) {
+        return false;
+    }
     const ggml_tensor * q_lat = dst->src[0];
     const ggml_tensor * kv    = dst->src[2];
     const ggml_tensor * s     = dst->src[3];
@@ -2012,53 +1642,14 @@ bool ggml_cuda_mallard_sparse_attn_supported(int device, const ggml_tensor * dst
         return false;
     }
     const msa_smem L = msa_layout((int) rec, (int) H, (int) G, (int) rot, (int) ((H + 7)/8));
-    return L.total <= 99*1024;
+    return L.total <= ggml_cuda_info().devices[device].smpbo;
 }
 
 template <int TPW, int NT, bool EX>
 static void mallard_sparse_attn_launch(const mallard_attn_args & a, const size_t smem, cudaStream_t stream) {
-    static bool attr_set[GGML_CUDA_MAX_DEVICES] = {};
-    const int dev = ggml_cuda_get_device();
-    if (!attr_set[dev]) {
-        CUDA_CHECK(cudaFuncSetAttribute(k_mallard_sparse_attn<TPW, NT, EX>, cudaFuncAttributeMaxDynamicSharedMemorySize, 99*1024));
-        attr_set[dev] = true;
-    }
+    static size_t attr_set[GGML_CUDA_MAX_DEVICES] = {};
+    mallard_smem_attr((const void *) k_mallard_sparse_attn<TPW, NT, EX>, attr_set, smem);
     k_mallard_sparse_attn<TPW, NT, EX><<<dim3(a.n_splits, a.n_rows), MSA_THREADS, smem, stream>>>(a);
-}
-
-template <int TPW, int NT>
-static void mallard_sparse_attn2_launch(const mallard_attn_args & a, const size_t smem, cudaStream_t stream) {
-    static bool attr_set[GGML_CUDA_MAX_DEVICES] = {};
-    const int dev = ggml_cuda_get_device();
-    if (!attr_set[dev]) {
-        CUDA_CHECK(cudaFuncSetAttribute(k_mallard_sparse_attn2<TPW, NT>, cudaFuncAttributeMaxDynamicSharedMemorySize, 99*1024));
-        attr_set[dev] = true;
-    }
-    k_mallard_sparse_attn2<TPW, NT><<<dim3(a.n_splits, a.n_rows), MSA_THREADS, smem, stream>>>(a);
-}
-
-template <int TPW>
-static void mallard_sparse_attn2_launch_nt(const mallard_attn_args & a, const size_t smem, cudaStream_t stream) {
-    switch ((a.H + 7)/8) {
-        case 1: mallard_sparse_attn2_launch<TPW, 1>(a, smem, stream); break;
-        case 2: mallard_sparse_attn2_launch<TPW, 2>(a, smem, stream); break;
-        case 3: mallard_sparse_attn2_launch<TPW, 3>(a, smem, stream); break;
-        default: GGML_ABORT("mallard_sparse_attn: unsupported head count %d", a.H);
-    }
-}
-
-// the dequantising read (v1) is the default. GGML_CUDA_MALLARD_ATTN_V2=1 selects the factorised read (v2) where it fits
-// (G rot = 128 or 256 within the shared memory budget): about 1% faster on the A40, but noisier than v1 on long-context
-// rows (MALLARD.md section 7)
-static bool mallard_attn_v2_ok(const int r, const int H, const int G, const int rot) {
-    static const bool v2 = [] {
-        const char * v = getenv("GGML_CUDA_MALLARD_ATTN_V2");
-        return v && *v && atoi(v) != 0;
-    }();
-    if (!v2 || (G*rot != 128 && G*rot != 256)) {
-        return false;
-    }
-    return msa2_layout((r + G*rot)/32*MSA_Q4, r, G, rot, (H + 7)/8).total <= 99*1024;
 }
 
 // GGML_CUDA_MALLARD_ATTN_F16=1: plain f16 products (q~, latent and P rounded to f16) instead of the hi/lo split
@@ -2129,22 +1720,6 @@ void ggml_cuda_mallard_sparse_attn(ggml_backend_cuda_context & ctx, ggml_tensor 
     a.part_ml = part_ml.get();
 
     cudaStream_t stream = ctx.stream();
-    if (mallard_attn_v2_ok(a.r, a.H, a.G, a.rot)) {
-        const size_t smem = msa2_layout((a.r + a.G*a.rot)/32*MSA_Q4, a.r, a.G, a.rot, (a.H + 7)/8).total;
-        switch (a.r / 128) {
-            case 2: mallard_sparse_attn2_launch_nt<2>(a, smem, stream); break;
-            case 3: mallard_sparse_attn2_launch_nt<3>(a, smem, stream); break;
-            case 4: mallard_sparse_attn2_launch_nt<4>(a, smem, stream); break;
-            case 5: mallard_sparse_attn2_launch_nt<5>(a, smem, stream); break;
-            case 6: mallard_sparse_attn2_launch_nt<6>(a, smem, stream); break;
-            case 8: mallard_sparse_attn2_launch_nt<8>(a, smem, stream); break;
-            default: GGML_ABORT("mallard_sparse_attn: unsupported rank %d", a.r);
-        }
-        CUDA_CHECK(cudaGetLastError());
-        k_mallard_sparse_attn_reduce<<<dim3(a.n_rows, a.H, (a.r + 255)/256), 256, 0, stream>>>(a);
-        CUDA_CHECK(cudaGetLastError());
-        return;
-    }
     const msa_smem L = msa_layout((a.r + a.G*a.rot)/32*MSA_Q4, a.H, a.G, a.rot, (a.H + 7)/8);
     switch (a.r / 128) {
         case 2: mallard_sparse_attn_launch_nt<2>(a, L.total, stream); break;
@@ -2166,13 +1741,20 @@ void ggml_cuda_mallard_sparse_attn(ggml_backend_cuda_context & ctx, ggml_tensor 
 // the operation its own kernel does (the square rounded before the sum, mean's row reduction with its block size and
 // order, the scale kernel's fma, the same logf / expf, two rounded products), so the outputs are the same bits.
 
+// GGML_CUDA_RESTRICT is empty on sm_90+ (PDL), so it stays out of the parameter list: there it would change the
+// template's signature between the device pass and the host stub (as in getrows.cu, restrict locals instead).
 template <bool BF16>
-static __global__ void k_mallard_knorm(const float * GGML_CUDA_RESTRICT kd, const int ncols,
-        const float * GGML_CUDA_RESTRICT x, const int64_t x_s1, const int64_t x_s2, const int G, const int nrot,
-        const float * GGML_CUDA_RESTRICT w, float * GGML_CUDA_RESTRICT s_out, float * GGML_CUDA_RESTRICT y,
+static __global__ void k_mallard_knorm(const float * kd_ptr, const int ncols,
+        const float * x_ptr, const int64_t x_s1, const int64_t x_s2, const int G, const int nrot,
+        const float * w_ptr, float * s_out_ptr, float * y_ptr,
         const float sc0, const float b0, const float sc1, const float b1) {
     const int row = blockIdx.x;
     const int col = threadIdx.x;
+    const float * GGML_CUDA_RESTRICT kd    = kd_ptr;
+    const float * GGML_CUDA_RESTRICT x     = x_ptr;
+    const float * GGML_CUDA_RESTRICT w     = w_ptr;
+    float       * GGML_CUDA_RESTRICT s_out = s_out_ptr;
+    float       * GGML_CUDA_RESTRICT y     = y_ptr;
 
     ggml_cuda_pdl_sync();
 

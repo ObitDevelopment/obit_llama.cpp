@@ -1527,6 +1527,26 @@ struct ggml_backend_cuda_context {
     int      rope_cs_next = 0;
     bool     rope_cs_on   = false;   // set for each graph evaluation
 
+    // The graph nodes being computed: the current node (or fused group) and the few after it. Both caches above take
+    // only an operand one of these nodes reads, for an output one of them writes. Anything else (a pool temporary, or a
+    // tensor a fallback builds on the stack, such as mul_mat_id's per-expert products) is never cached: no graph node
+    // writes that memory, so nothing would drop a stale entry.
+    static constexpr int CACHE_NODE_WINDOW = 32;
+    ggml_tensor * const * cache_nodes   = nullptr;
+    int                   cache_n_nodes = 0;
+
+    bool cache_graph_operands(const ggml_tensor * src, const ggml_tensor * dst) const {
+        bool src_ok = false, dst_ok = false;
+        for (int j = 0; j < cache_n_nodes && !(src_ok && dst_ok); ++j) {
+            const ggml_tensor * n = cache_nodes[j];
+            dst_ok = dst_ok || n == dst;
+            for (int k = 0; k < GGML_MAX_SRC && !src_ok; ++k) {
+                src_ok = n->src[k] == src;
+            }
+        }
+        return src_ok && dst_ok;
+    }
+
     ~ggml_backend_cuda_context();
 
     cudaStream_t stream(int device, int stream) {
