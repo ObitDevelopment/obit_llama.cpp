@@ -1789,12 +1789,12 @@ static void mallard_sparse_attn_launch(const mallard_attn_args & a, const size_t
     k_mallard_sparse_attn<TPW, NT, EX, PM><<<dim3(a.n_splits, a.n_rows), MSA_THREADS, smem, stream>>>(a);
 }
 
-// GGML_CUDA_MALLARD_ATTN_PRECISE: 0 = plain MMA chains and an fp32 split merge; 1 (default) = a fresh MMA accumulator
-// per 32-key tile of c^T P and the split merge in fp64; 2 = as 1 plus a fresh accumulator per latent slice of the scores
+// GGML_CUDA_MALLARD_ATTN_PRECISE: 0 = plain MMA chains and an fp32 split merge; 1 = a fresh MMA accumulator per 32-key
+// tile of c^T P and the split merge in fp64; 2 (default) = as 1 plus a fresh accumulator per latent slice of the scores
 static int mallard_attn_precise() {
     static const int mode = [] {
         const char * v = getenv("GGML_CUDA_MALLARD_ATTN_PRECISE");
-        return v && *v ? std::max(0, std::min(2, atoi(v))) : 1;
+        return v && *v ? std::max(0, std::min(2, atoi(v))) : 2;
     }();
     return mode;
 }
