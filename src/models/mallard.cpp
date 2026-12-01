@@ -527,9 +527,10 @@ ggml_tensor * llama_model_mallard::graph::build_layer_attn_mla(
             const int64_t n_row    = k_all->ne[0];                                                  // r + G*rot
             ggml_tensor * rows_all = ggml_view_2d(ctx0, k_all, n_row, n_kv, k_all->nb[2], 0);       // [r + G*rot, n_kv]
             ggml_tensor * s2       = ggml_view_2d(ctx0, s_all, G,     n_kv, s_all->nb[2], 0);       // [G, n_kv]
-            ggml_tensor * mask_2   = ggml_view_2d(ctx0, kq_mask, n_kv, n_tps, kq_mask->nb[1], 0);
             ggml_tensor * top_k_2  = ggml_view_2d(ctx0, top_k, k, n_tps, top_k->nb[1], 0);
-            ggml_tensor * o_lat    = ggml_mallard_sparse_attn(ctx0, q_lat, q_rope, rows_all, s2, top_k_2, mask_2, kq_scale_mla);
+            // the mask itself, not a view of it: the scheduler copies a host input to the device once per source
+            // tensor, so a per-layer view would cost one n_kv x n_tps copy per layer (and its transfer per ubatch)
+            ggml_tensor * o_lat    = ggml_mallard_sparse_attn(ctx0, q_lat, q_rope, rows_all, s2, top_k_2, kq_mask, kq_scale_mla);
 
             if (mallard_cache_dev_supports(ki_all, top_k) && mallard_cache_dev_supports(k_all, o_lat)) {
                 cb(top_k, "top_k", il);
