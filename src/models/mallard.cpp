@@ -368,6 +368,14 @@ static bool mallard_fused_attn() {
     return on;
 }
 
+// Fused prefill: ubatches of more than MALLARD_GATHER_MAX_TOKENS rows (one sequence, n_kv > k) run the decode ops over
+// all of their rows at once (ggml_mallard_indexer_topk + ggml_mallard_sparse_attn; on CUDA both have prompt-sized
+// kernels) instead of the blocked prefill below. LLAMA_MALLARD_FUSED_PREFILL=0 keeps the blocked prefill.
+static bool mallard_fused_prefill() {
+    static const bool on = mallard_env_on("LLAMA_MALLARD_FUSED_PREFILL");
+    return on;
+}
+
 // A fused op is used only if the device holding the cache it reads supports it (on CUDA: sm_70+ for the indexer,
 // sm_80+ for the read, within the device's shared memory). Elsewhere the stock ops run instead of the op moving to the
 // CPU.
@@ -495,6 +503,53 @@ ggml_tensor * llama_model_mallard::graph::build_layer_attn_mla(
     const int64_t n_tps = n_tokens / ns;
 
     ggml_tensor * kq_mask = inp_attn->get_kq_mask(); // [n_kv, n_tps, 1, ns]
+
+    const float kq_scale_mla = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(hd)) : hparams.f_attention_scale;
+
+    if (n_kv > (int64_t) hparams.indexer_top_k && ns == 1 && n_tps > MALLARD_GATHER_MAX_TOKENS && mallard_fused_prefill() &&
+            !layer.indexer_proj && k_all->type == GGML_TYPE_Q4_1 && s_all->type == GGML_TYPE_F32) {
+        // ------------------------------------------------------------ fused prefill: every row of the ubatch at once
+        const int64_t k = hparams.indexer_top_k;
+
+        ggml_tensor * ki_all = mctx_idx->get_k(ctx0, il); // [d_idx, 1, n_kv, 1]
+        const ggml_type ix_type = ki_all->type;
+        if (ix_type == GGML_TYPE_Q8_0 || ix_type == GGML_TYPE_F32 || ix_type == GGML_TYPE_F16) {
+            ggml_tensor * qi4   = ggml_view_4d(ctx0, qi, d_idx, n_idx, n_tps, 1, qi->nb[1], qi->nb[2], qi->nb[2]*n_tps, 0);
+            ggml_tensor * top_k = ggml_mallard_indexer_topk(ctx0, qi4, ki_all, kq_mask, (int) k);   // [k, n_tps, 1, 1]
+
+            // q~ = W_uk,g^T (w[rot:] q^nope)   [r, n_tps, H]
+            ggml_tensor * q_nope = ggml_view_3d(ctx0, q, nope, H, n_tokens, q->nb[1], q->nb[2], ggml_row_size(q->type, rot));
+            q_nope = ggml_mul(ctx0, q_nope, kn_nope);
+            q_nope = ggml_permute(ctx0, q_nope, 0, 2, 1, 3);                                      // [nope, n_tps, H]
+            ggml_tensor * q_lat = ggml_mul_mat(ctx0, layer.wk_b, q_nope);
+
+            ggml_tensor * q_rope   = ggml_view_3d(ctx0, q, rot, n_tps, H, q->nb[2], q->nb[1], 0);   // [rot, n_tps, H]
+            const int64_t n_row    = k_all->ne[0];                                                  // r + G*rot
+            ggml_tensor * rows_all = ggml_view_2d(ctx0, k_all, n_row, n_kv, k_all->nb[2], 0);       // [r + G*rot, n_kv]
+            ggml_tensor * s2       = ggml_view_2d(ctx0, s_all, G,     n_kv, s_all->nb[2], 0);       // [G, n_kv]
+            ggml_tensor * mask_2   = ggml_view_2d(ctx0, kq_mask, n_kv, n_tps, kq_mask->nb[1], 0);
+            ggml_tensor * top_k_2  = ggml_view_2d(ctx0, top_k, k, n_tps, top_k->nb[1], 0);
+            ggml_tensor * o_lat    = ggml_mallard_sparse_attn(ctx0, q_lat, q_rope, rows_all, s2, top_k_2, mask_2, kq_scale_mla);
+
+            if (mallard_cache_dev_supports(ki_all, top_k) && mallard_cache_dev_supports(k_all, o_lat)) {
+                cb(top_k, "top_k", il);
+                cb(q_lat, "q_lat", il);
+                cb(o_lat, "o_lat", il);                                                         // [r, n_tps, H]
+
+                ggml_tensor * o = ggml_mul_mat(ctx0, layer.wv_b, o_lat);
+                o = ggml_permute(ctx0, o, 0, 2, 1, 3);                    // [hd, H, n_tps]
+                o = ggml_cont_2d(ctx0, o, hd * H, n_tokens);
+                cb(o, "attn_pregate", il);
+
+                o = ggml_mul(ctx0, o, ggml_sigmoid(ctx0, gate));
+                cb(o, "attn_gated", il);
+
+                o = build_lora_mm(layer.wo, o, layer.wo_s);
+                cb(o, "attn_output", il);
+                return o;
+            }
+        }
+    }
 
     if (n_kv > (int64_t) hparams.indexer_top_k && ns == 1 && n_tps > MALLARD_GATHER_MAX_TOKENS &&
             mallard_decode_gather() && mallard_prefill_gather()) {

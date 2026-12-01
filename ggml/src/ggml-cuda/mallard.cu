@@ -891,38 +891,59 @@ void ggml_cuda_mallard_indexer_topk(ggml_backend_cuda_context & ctx, ggml_tensor
     cpr = std::min(cpr, MTK_CPR_MAX);
     const int rows_per_launch = std::min(n_rows, std::max(1, cap / cpr));
 
-    ggml_cuda_pool_alloc<float>    scores(pool, (size_t) n_rows*n_kv);
+    // prompt-sized ubatches: the rows go in chunks, so the f32 score buffer stays within GGML_CUDA_MALLARD_IX_SCORE_MB
+    // (default 256) instead of growing with n_rows x n_kv
+    static const int64_t score_budget = [] {
+        const char * v = getenv("GGML_CUDA_MALLARD_IX_SCORE_MB");
+        const int64_t n = v && *v ? atoll(v) : 0;
+        return (n > 0 ? n : 256) * 1024 * 1024;
+    }();
+    const int rows_per_chunk = (int) std::max<int64_t>(1, std::min<int64_t>(n_rows, score_budget / ((int64_t) n_kv*sizeof(float))));
+
+    ggml_cuda_pool_alloc<float>    scores(pool, (size_t) rows_per_chunk*n_kv);
     ggml_cuda_pool_alloc<unsigned> ws(pool, (size_t) rows_per_launch*MTK_WS_ROW);
     unsigned * wsp = ws.get();
 
-    // the score kernel zeroes the first top-k launch's workspace
-    const int ws_n = rows_per_launch*MTK_WS_ROW;
-    switch (H) {
-        case 1: mallard_ix_score_launch<1>(q, k, mask, scores.get(), wsp, ws_n, stream); break;
-        case 2: mallard_ix_score_launch<2>(q, k, mask, scores.get(), wsp, ws_n, stream); break;
-        case 4: mallard_ix_score_launch<4>(q, k, mask, scores.get(), wsp, ws_n, stream); break;
-        case 8: mallard_ix_score_launch<8>(q, k, mask, scores.get(), wsp, ws_n, stream); break;
-        default: GGML_ABORT("mallard_indexer_topk: unsupported head count %d", H);
-    }
+    for (int c0 = 0; c0 < n_rows; c0 += rows_per_chunk) {
+        const int nc = std::min(rows_per_chunk, n_rows - c0);
+        // this chunk's query and mask rows, as views
+        ggml_tensor qc = *q;
+        qc.data  = (char *) q->data + (size_t) c0*q->nb[2];
+        qc.ne[2] = nc;
+        ggml_tensor mc = *mask;
+        mc.data  = (char *) mask->data + (size_t) c0*mask->nb[1];
+        mc.ne[1] = nc;
 
-    const float * sp = scores.get();
-    int64_t ld = n_kv;
-    int kk = top_k;
-    int n = n_kv;
-    for (int row0 = 0; row0 < n_rows; row0 += rows_per_launch) {
-        const int nr = std::min(n_rows - row0, rows_per_launch);
-        if (row0 > 0) {
-            CUDA_CHECK(cudaMemsetAsync(wsp, 0, (size_t) nr*MTK_WS_ROW*sizeof(unsigned), stream));
+        // the score kernel zeroes the first top-k launch's workspace
+        const int ws_n = std::min(nc, rows_per_launch)*MTK_WS_ROW;
+        switch (H) {
+            case 1: mallard_ix_score_launch<1>(&qc, k, &mc, scores.get(), wsp, ws_n, stream); break;
+            case 2: mallard_ix_score_launch<2>(&qc, k, &mc, scores.get(), wsp, ws_n, stream); break;
+            case 4: mallard_ix_score_launch<4>(&qc, k, &mc, scores.get(), wsp, ws_n, stream); break;
+            case 8: mallard_ix_score_launch<8>(&qc, k, &mc, scores.get(), wsp, ws_n, stream); break;
+            default: GGML_ABORT("mallard_indexer_topk: unsupported head count %d", H);
         }
-        int r0 = row0;
-        if (mallard_topk_coop()) {
-            void * params[] = { (void *) &sp, (void *) &ld, (void *) &n, (void *) &kk, (void *) &out, (void *) &out_ld,
-                                (void *) &wsp, (void *) &r0, (void *) &cpr };
-            CUDA_CHECK(cudaLaunchCooperativeKernel((const void *) k_mallard_topk, dim3(cpr, nr), dim3(MTK_THREADS), params, 0, stream));
-        } else {
-            k_mallard_topk<<<dim3(cpr, nr), MTK_THREADS, 0, stream>>>(sp, ld, n, kk, out, out_ld, wsp, r0, cpr);
+
+        const float * sp = scores.get();
+        int64_t ld = n_kv;
+        int kk = top_k;
+        int n = n_kv;
+        int * outc = out + (int64_t) c0*out_ld;
+        for (int row0 = 0; row0 < nc; row0 += rows_per_launch) {
+            const int nr = std::min(nc - row0, rows_per_launch);
+            if (row0 > 0) {
+                CUDA_CHECK(cudaMemsetAsync(wsp, 0, (size_t) nr*MTK_WS_ROW*sizeof(unsigned), stream));
+            }
+            int r0 = row0;
+            if (mallard_topk_coop()) {
+                void * params[] = { (void *) &sp, (void *) &ld, (void *) &n, (void *) &kk, (void *) &outc, (void *) &out_ld,
+                                    (void *) &wsp, (void *) &r0, (void *) &cpr };
+                CUDA_CHECK(cudaLaunchCooperativeKernel((const void *) k_mallard_topk, dim3(cpr, nr), dim3(MTK_THREADS), params, 0, stream));
+            } else {
+                k_mallard_topk<<<dim3(cpr, nr), MTK_THREADS, 0, stream>>>(sp, ld, n, kk, outc, out_ld, wsp, r0, cpr);
+            }
+            CUDA_CHECK(cudaGetLastError());
         }
-        CUDA_CHECK(cudaGetLastError());
     }
 }
 
@@ -1814,6 +1835,10 @@ void ggml_cuda_mallard_sparse_attn(ggml_backend_cuda_context & ctx, ggml_tensor 
     const ggml_tensor * mask   = dst->src[5];
 
     GGML_ASSERT(ggml_is_contiguous(dst));
+
+    if (q_lat->ne[1] > MALLARD_PF_MIN_ROWS && ggml_cuda_mallard_sparse_attn_prefill(ctx, dst)) {
+        return;
+    }
 
     mallard_attn_args a;
     a.r      = q_lat->ne[0];

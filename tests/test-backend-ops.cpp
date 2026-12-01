@@ -8310,6 +8310,28 @@ struct test_mallard_sparse_attn : public test_case {
         return 5e-7;
     }
 
+    // more than 8 rows: the CUDA prefill kernels (f16 latent, query and P; fp32 accumulation and softmax), held to
+    // max |d| / max |ref| <= 2e-3 over the output
+    bool prefill() const {
+        return nr > 8;
+    }
+
+    double max_err() override {
+        return prefill() ? 2e-3 : max_nmse_err();
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        if (!prefill()) {
+            return nmse(a, b, n);
+        }
+        double md = 0.0, mr = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            md = std::max(md, (double) std::fabs(a[i] - b[i]));
+            mr = std::max(mr, (double) std::fabs(b[i]));
+        }
+        return mr > 0.0 ? md / mr : md;
+    }
+
     test_mallard_sparse_attn(int64_t r = 1024, int64_t H = 16, int64_t G = 4, int64_t rot = 64, int64_t kv = 6000,
             int64_t K = 4096, int64_t nr = 1)
         : r(r), H(H), G(G), rot(rot), kv(kv), K(K), nr(nr) {}
@@ -11066,6 +11088,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_mallard_sparse_attn(640, 24, 4, 64, 5000, 4096, 2));
     test_cases.emplace_back(new test_mallard_sparse_attn(1024, 24, 4, 64, 300, 64, 3));
+    // prefill-sized ubatches (CUDA: one CTA per row; v16 at 16 x r1024 and 24 x r640, v9 elsewhere), incl. a last row
+    // with masked cells inside its selection and selections that are not a whole number of key tiles
+    for (int64_t r : { 512, 768, 1024 }) {
+        test_cases.emplace_back(new test_mallard_sparse_attn(r, 16, 4, 64, 6000, 4096, 33));
+    }
+    test_cases.emplace_back(new test_mallard_sparse_attn(640,  24, 4, 64, 5000, 4096, 40));
+    test_cases.emplace_back(new test_mallard_sparse_attn(1024, 24, 4, 64, 5000, 4096, 17));
+    test_cases.emplace_back(new test_mallard_sparse_attn(1024, 16, 4, 64, 3000, 1000, 64));
+    test_cases.emplace_back(new test_mallard_sparse_attn(640,  24, 4, 64, 3000, 1000, 64));
+    test_cases.emplace_back(new test_mallard_sparse_attn(512,   8, 4, 64, 2000, 600,  20));
+    // mallard_indexer_topk with prompt-sized ubatches (CUDA: the rows go in chunks of a bounded score buffer at 131k)
+    test_cases.emplace_back(new test_mallard_indexer_topk(128, 4, 8192,   300, 4096));
+    test_cases.emplace_back(new test_mallard_indexer_topk(128, 4, 131072, 520, 4096));
 
     return test_cases;
 }
