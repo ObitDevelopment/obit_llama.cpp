@@ -35,8 +35,10 @@ Release checks, run on an NVIDIA A40 with both sizes at UD-Q4_K_XL:
 | llama-server defaults (4 slots, unified KV), 4 concurrent long prompts | each slot correct, same answers as `-np 1` | same |
 
 - **A new user's path:** a fresh clone, the build command below, and `llama-server -m <gguf>` with nothing else.
-  - This works for both sizes on the real card and on simulated 24 / 16 / 12 GB cards. llama.cpp shrinks the context
-    automatically to fit (27B on 24 GB: 61k with the default 4 slots).
+  - This works for both sizes on the real card and on simulated 24 / 16 / 12 GB cards. Every one of them starts with the
+    full 262k context and the default 4 slots, with all layers on the GPU: 7.7 GiB for the 9B and 20.3 GiB for the 27B.
+  - A 100k-token prompt at 262k context, all layers on the GPU, `-np 1`: peak GPU memory 7.6 GiB (9B) and 19.8 GiB
+    (27B). Prefill runs in bounded blocks, so the scratch memory stays small at any context.
   - llama-completion, llama-cli, llama-bench, llama-perplexity, llama-imatrix and llama-quantize have been run.
 - **CPU:** the tiny-model parity gate passes. Real-model CPU speed is untested.
 - **Other backends:** Metal, Vulkan, ROCm and SYCL are untested. The graph uses only stock ggml ops, but some (top-k
@@ -52,16 +54,17 @@ Release checks, run on an NVIDIA A40 with both sizes at UD-Q4_K_XL:
     88 / 84 / 75 / 52; the limit for Mallard on the A40 108 / 108 / 107 / 105.
   - Decode reads only the top-4096 selected latent rows (the decode gather, on by default;
     `LLAMA_MALLARD_DECODE_GATHER=0` restores the whole-cache read, 8.8 tok/s at 32k).
-  - Long-context prefill still reads the whole cache: pp512 at 8k / 32k / 131k depth is 1,759 / 560 / 158 tok/s.
+  - Prefill runs in blocks of prompt rows, so its scratch memory stays small at any context (MALLARD.md section 1.2).
+    pp512 at 8k / 32k / 131k depth is 1,759 / 559 / 214 tok/s on the 9B and 641 / 211 / 103 on the 27B.
   - Several server slots share one cache, and every decode step currently scans all of it. So 4 busy slots give about
     the same total throughput as 1.
-  - Fused decode kernels and sparse prefill are in progress (Mallard 1.1).
+  - Fused indexer, top-k and sparse-attention CUDA kernels are in progress (Mallard 1.1).
 - **Long-context logit checks:** a few copy-heavy positions are very sensitive to engine noise, in the HF release too.
   A chunk-size change alone moves the release's own logits by KL 0.36 on one 32k row. Compare engines over several
   rows (MALLARD.md section 7, item 9).
 - **Speculative decoding:** Qwen's own MTP head drafts for Mallard unchanged (1.33x on the 9B, 1.80x on the 27B on
-  an A40; MALLARD.md section 6.1). On a 24 GB card with the 27B, add `-np 1`: the default 4 slots leave only about
-  14k of context next to the draft model.
+  an A40; MALLARD.md section 6.1). On a 24 GB card the 27B with the draft model starts at 71k context with the
+  default 4 slots; add `-np 1 -c <n>` to choose the context yourself.
 - **Not supported:** flash attention (forced off for the Mallard layers), context shift / K-shift.
 - **Untested:** session save / restore, multi-GPU splits.
 
@@ -76,9 +79,8 @@ python convert_hf_to_gguf.py /path/to/Obit-Mallard-1.0-9B --outtype bf16 --outfi
 # quantize (Mallard's MLA / indexer tensors stay at Q8_0; UD 3.1 recipes: MALLARD.md section 5)
 build/bin/llama-quantize Obit-Mallard-1.0-9B-BF16.gguf Obit-Mallard-1.0-9B-Q8_0.gguf Q8_0
 
-# run: keep -ub small at long context (each converted layer holds n_kv x n_ubatch x 16 heads of fp32 scores:
-# about 1.1 GB at 131k with -ub 128)
-build/bin/llama-completion -m Obit-Mallard-1.0-9B-Q8_0.gguf -c 131072 -ub 128 -ngl 99 -p "..."
+# run (the full 262k context: about 8 GiB of GPU memory for the 9B at Q4, 20 GiB for the 27B)
+build/bin/llama-completion -m Obit-Mallard-1.0-9B-Q8_0.gguf -c 262144 -ngl 99 -p "..."
 ```
 
 Cache flags. The cache has three parts per converted layer:
@@ -101,6 +103,10 @@ The Gated-DeltaNet state is a constant on top, the same as Qwen3.5's.
 Other switches:
 - `LLAMA_MALLARD_DECODE_GATHER=0|1` (default 1): the gathered decode read for ubatches of at most 8 tokens past 4096
   context; 0 is the whole-cache read.
+- `LLAMA_MALLARD_PREFILL_DENSE_MB=<MB>` (default 256): the scratch budget of the blocked prefill's dense read. Higher
+  is a little faster at 8k-32k (the unbounded read is 6-12% faster there); 0 always uses the gathered read.
+  `LLAMA_MALLARD_PREFILL_GATHER=0` restores the old one-shot whole-cache prefill, whose scratch grows with
+  context x `-ub` (about 8 GB at 262k with `-ub 128` on the 27B).
 - `LLAMA_MALLARD_ACT_BF16=0|1` rounds activations to bf16 at the release's points before the cache quantizers. It is on
   by default for non-F32/F16 weights.
 - `NVIDIA_TF32_OVERRIDE=0` makes every CUDA F32 x F32 matmul IEEE fp32 (no TF32); use it for parity work.

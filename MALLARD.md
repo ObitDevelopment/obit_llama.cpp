@@ -27,35 +27,36 @@ This section compares stock llama.cpp, this fork, and the hardware limit for Mal
 - **Benchmark:** `llama-bench -ngl 99 -p 512 -n 128 -d <depth>`, with 2 repetitions at depth 0 and 1 at the other depths.
 - **Stock llama.cpp:** this fork's upstream base (4d9176092d), Qwen3.5-9B / Qwen3.8-27B UD-Q4_K_XL, run with its defaults
   (`-ub 512`, `-fa auto`, f16 K/V).
-- **This fork:** `mallard` at a3590d04, Obit-Mallard-1.0-9B / 27B UD-Q4_K_XL, `-ub 256`.
+- **This fork:** `mallard` at 92e6ec45 (blocked prefill), Obit-Mallard-1.0-9B / 27B UD-Q4_K_XL, llama-bench defaults
+  (`-ub 512`).
 - **Absolute max:** the A40 limit for the Mallard model at that depth (see [Absolute max](#absolute-max)). Both
   quants are the same Unsloth Dynamic 3.1 recipe.
 
-9B, tokens per second (2026-11-30). Mallard's weights are 67 MB smaller:
+9B, tokens per second (2026-12-01). Mallard's weights are 67 MB smaller:
 
 | test | stock llama.cpp, Qwen3.5-9B | this fork, Mallard 9B | absolute max, Mallard 9B | fork % of max |
 |---|---|---|---|---|
-| pp512 | 3,671 | 3,349 | 21,189 | 15.8% |
-| tg128 | 87.8 | 82.1 | 108.3 | 75.8% |
+| pp512 | 3,671 | 3,416 | 21,189 | 16.1% |
+| tg128 | 87.8 | 81.6 | 108.3 | 75.3% |
 | pp512 @ d8192 | 3,544 | 1,759 | 17,066 | 10.3% |
-| tg128 @ d8192 | 84.1 | 49.0 | 107.7 | 45.5% |
-| pp512 @ d32768 | 2,971 | 560 | 16,317 | 3.4% |
-| tg128 @ d32768 | 74.9 | 39.5 | 107.2 | 36.9% |
-| pp512 @ d131072 | 1,816 | 158 | 13,880 | 1.1% |
-| tg128 @ d131072 | 52.2 | 23.0 | 105.3 | 21.8% |
+| tg128 @ d8192 | 84.1 | 49.2 | 107.7 | 45.6% |
+| pp512 @ d32768 | 2,971 | 559 | 16,317 | 3.4% |
+| tg128 @ d32768 | 74.9 | 39.9 | 107.2 | 37.2% |
+| pp512 @ d131072 | 1,816 | 214 | 13,880 | 1.5% |
+| tg128 @ d131072 | 52.2 | 23.0 | 105.3 | 21.9% |
 
-27B, tokens per second (2026-11-30). The rows compare Qwen3.8-27B with Mallard 27B, both UD-Q4_K_XL; Mallard's
+27B, tokens per second (2026-12-01). The rows compare Qwen3.8-27B with Mallard 27B, both UD-Q4_K_XL; Mallard's
 weights are 123 MB smaller:
 
 | test | stock llama.cpp, Qwen3.8-27B | this fork, Mallard 27B | absolute max, Mallard 27B | fork % of max |
 |---|---|---|---|---|
-| pp512 | 1,227 | 1,148 | 6,045 | 19.0% |
-| tg128 | 30.0 | 28.1 | 34.6 | 81.2% |
-| pp512 @ d8192 | 1,173 | 653 | 5,024 | 13.0% |
+| pp512 | 1,227 | 1,159 | 6,045 | 19.2% |
+| tg128 | 30.0 | 28.0 | 34.6 | 80.9% |
+| pp512 @ d8192 | 1,173 | 641 | 5,024 | 12.8% |
 | tg128 @ d8192 | 29.1 | 17.4 | 34.5 | 50.4% |
-| pp512 @ d32768 | 978 | 222 | 4,891 | 4.5% |
-| tg128 @ d32768 | 27.0 | 15.0 | 34.4 | 43.5% |
-| pp512 @ d131072 | 578 | 62.9 | 4,426 | 1.4% |
+| pp512 @ d32768 | 978 | 211 | 4,891 | 4.3% |
+| tg128 @ d32768 | 27.0 | 15.0 | 34.4 | 43.6% |
+| pp512 @ d131072 | 578 | 103 | 4,426 | 2.3% |
 | tg128 @ d131072 | 20.7 | 9.7 | 34.0 | 28.5% |
 
 **Where the fork stands.** Today the fork is slower than stock llama.cpp on stock Qwen at every depth, even though it
@@ -69,9 +70,12 @@ reads far less cache. The gap has three causes, and each has a fix in progress:
 
    Fix: a fused indexer-score + top-k kernel that reads the stored keys directly, and one fused sparse-attention
    read.
-2. **Prefill is still a whole-cache read.** Each prompt token scores and attends over every cached row. That is why
-   pp512 falls from 3,349 to 158 tok/s at 131k. Fix: sparse prefill that attends only to each query's 4,096 selected
-   rows.
+2. **Prefill is built from stock ops.** Prefill runs in blocks of prompt rows, so its scratch memory is bounded
+   (section 1.2): a dense read of the whole cache while a block of at least 16 rows fits a 256 MB score budget, and a
+   gather of each row's 4,096 selected latent rows beyond that. The gather made pp512 at 131k 1.4x (9B) and 1.6x
+   (27B) faster than the old one-shot whole-cache read, and the bounded blocks cost 6-12% at 8k-32k (old read on the
+   same build: 9B 1,905 / 632, 27B 682 / 233 tok/s at 8k / 32k). Both reads still materialize f32 rows and scores
+   in global memory. Fix: one fused sparse-attention kernel that reads the q4_1 rows directly.
 3. **Speculative verify rows each run their own top-k.** Fix: score the 2-4 verify rows in one indexer pass.
 
 ### Absolute max
@@ -190,8 +194,27 @@ o_t      = c_g^T softmax((s_g * q~ . c_g + q_rope . kr_g) / sqrt(hd) + mask_g)
 
 The cost per token is set by k, not by n_kv: it dequantizes 4,096 latent rows instead of the whole cache and builds
 no n_kv-wide score or top-k mask. The math is identical to the whole-cache read: masked keys contribute exp(-inf) = 0
-there. Below k, larger ubatches and prefill keep the whole-cache read. `LLAMA_MALLARD_DECODE_GATHER=0` switches the
-gather off (the old whole-cache decode, for comparison).
+there. Below k the whole-cache read is used. `LLAMA_MALLARD_DECODE_GATHER=0` switches the gather off (the old
+whole-cache decode, for comparison).
+
+**Blocked prefill.** When n_kv > k, ubatches of more than 8 rows from a single sequence (the default unified cache)
+run the indexer, top-k and read in blocks of prompt rows. The scratch memory is then bounded by the block, not by
+ubatch x n_kv x heads. That product was about 8 GB at 262k with `-ub 128` on the 27B. Each block uses one of two reads:
+
+- **dense:** the whole-cache read above, on the block's rows. Blocks hold `budget / (n_kv · 16 · H)` rows; rows x
+  heads go in the GEMMs' N dimension. Used while a block keeps at least 16 rows.
+- **gather:** the decode gather batched over a block of `LLAMA_MALLARD_PREFILL_BLOCK` rows (default 8). P · c is an
+  outer-product GEMM over the k gathered rows, so no transposed copy is made. Cost per row does not grow with n_kv.
+
+`LLAMA_MALLARD_PREFILL_DENSE_MB` sets the budget (default 256; higher is a little faster at 8k-32k, 0 always
+gathers). `LLAMA_MALLARD_PREFILL_GATHER=0` restores the one-shot whole-cache read.
+
+On an A40, against the one-shot read:
+- KL at 8k is inside the engine's own floor (the one-shot read against itself at `-ub 256`): 9B 3.9e-3 dense /
+  5.6e-3 gather vs 5.9e-3; 27B 2.8e-3 / 3.1e-3 vs 3.7e-3.
+- Perplexity at 32k is the same: 9B 6.857 vs 6.855, 27B 6.159 vs 6.163.
+- Peak GPU memory at 262k, all layers on the GPU, `-np 1`, default `-ub`, with a 100k-token prompt: 9B 7.6 GiB
+  (17.2 at `-ub 256` before), 27B 19.8 GiB (27.5 at `-ub 128` before).
 
 ### 1.3 Cache
 
