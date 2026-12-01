@@ -23,24 +23,26 @@ This fork runs Obit Mallard 1.0 (9B and 27B): Qwen3.5 / Qwen3.8 with the full-at
 latent cache, read through a DSA lightning indexer (top-4096 keys). Design, parity, performance and every switch are in
 [MALLARD.md](MALLARD.md).
 
-**Status: beta (Mallard 1.0, 2026-12-01).** Not yet speed-optimized: fused CUDA kernels are in progress for Mallard 1.1.
+**Status: beta (Mallard 1.0, 2026-12-01).** About parity with stock llama.cpp on stock Qwen: decode is within 5% up
+to 8k and faster from 32k on (1.42x on the 9B and 1.29x on the 27B at 131k); prefill is 77-96% of stock on the 9B
+and 80% to 1.27x on the 27B.
 
 Speed in tokens per second on one NVIDIA A40, UD-Q4_K_XL, `llama-bench -ngl 99` at each context depth. "Stock" is stock
 llama.cpp on stock Qwen3.5-9B / Qwen3.8-27B.
 
 | | depth 0 | 8k | 32k | 131k |
 |---|---|---|---|---|
-| 9B decode (tg128), this fork | 81.6 | 49.2 | 39.9 | 23.0 |
+| 9B decode (tg128), this fork | 84.4 | 82.3 | 80.3 | 74.4 |
 | 9B decode, stock | 87.8 | 84.1 | 74.9 | 52.2 |
-| 9B prefill (pp512), this fork | 3,416 | 1,759 | 559 | 214 |
+| 9B prefill (pp512), this fork | 3,473 | 2,746 | 2,454 | 1,741 |
 | 9B prefill, stock | 3,671 | 3,544 | 2,971 | 1,816 |
-| 27B decode (tg128), this fork | 28.0 | 17.4 | 15.0 | 9.7 |
+| 27B decode (tg128), this fork | 28.5 | 28.1 | 27.8 | 26.7 |
 | 27B decode, stock | 30.0 | 29.1 | 27.0 | 20.7 |
-| 27B prefill (pp512), this fork | 1,159 | 641 | 211 | 103 |
+| 27B prefill (pp512), this fork | 1,145 | 933 | 881 | 737 |
 | 27B prefill, stock | 1,227 | 1,173 | 978 | 578 |
 
-- **Headroom:** Mallard's A40 decode limit stays flat with depth (9B: 108 tok/s at depth 0, 105 at 131k), where stock
-  Qwen's falls to 60 at 131k. The kernel work targets that gap: [MALLARD.md, Performance](MALLARD.md#performance).
+- **Headroom:** Mallard's decode reads only 4,096 cache rows per token, so it stays nearly flat with depth, while stock
+  Qwen rereads its whole cache. The A40 limits and the per-test % are in [MALLARD.md, Performance](MALLARD.md#performance).
 - **Speculative decoding:** Qwen's own MTP head works as a draft unchanged: 1.33x on the 9B, 1.80x on the 27B
   ([MALLARD.md section 6.1](MALLARD.md#61-speculative-decoding-with-qwens-mtp-head)).
 - **Memory:** `llama-server -m <gguf>` with nothing else gives the full 262k context and 4 slots, all layers on the

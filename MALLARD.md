@@ -21,68 +21,56 @@ Status:
 
 ## Performance
 
-This section compares stock llama.cpp, this fork, and the hardware limit for Mallard. It is updated as kernels land.
+This section compares stock llama.cpp, this fork, and the hardware limit for Mallard.
 
 - **Card:** one NVIDIA A40 (sm_86, 48 GB), CUDA 12.1, gcc 11.
-- **Benchmark:** `llama-bench -ngl 99 -p 512 -n 128 -d <depth>`, with 2 repetitions at depth 0 and 1 at the other depths.
+- **Benchmark:** `llama-bench -ngl 99 -p 512 -n 128 -d <depth> -r 2`.
 - **Stock llama.cpp:** this fork's upstream base (4d9176092d), Qwen3.5-9B / Qwen3.8-27B UD-Q4_K_XL, run with its defaults
   (`-ub 512`, `-fa auto`, f16 K/V).
-- **This fork:** Obit-Mallard-1.0-9B / 27B UD-Q4_K_XL, llama-bench defaults (`-ub 512`), at two points:
-  - blocked prefill: `mallard` at 92e6ec45, stock ops in the decode read;
-  - fused decode ops: the fused indexer + top-k and sparse-attention read plus the small-kernel fusions (section 1.2,
-    "Fused decode ops") on top of the blocked prefill, default settings.
+- **This fork:** `mallard` for the 1.0 release (fused decode and prefill ops, section 1.2), Obit-Mallard-1.0-9B / 27B
+  UD-Q4_K_XL, default settings.
 - **Absolute max:** the A40 limit for the Mallard model at that depth (see [Absolute max](#absolute-max)). Both
   quants are the same Unsloth Dynamic 3.1 recipe.
 
 9B, tokens per second (2026-12-01). Mallard's weights are 67 MB smaller:
 
-| test | stock llama.cpp, Qwen3.5-9B | this fork, blocked prefill | this fork, fused decode ops | absolute max, Mallard 9B | fork % of max |
+| test | stock llama.cpp, Qwen3.5-9B | this fork, Mallard 9B | fork vs stock | absolute max, Mallard 9B | fork % of max |
 |---|---|---|---|---|---|
-| pp512 | 3,671 | 3,416 | 3,437 | 21,189 | 16.2% |
-| tg128 | 87.8 | 81.6 | 84.0 | 108.3 | 77.5% |
-| pp512 @ d8192 | 3,544 | 1,759 | 1,831 | 17,066 | 10.7% |
-| tg128 @ d8192 | 84.1 | 49.2 | 82.5 | 107.7 | 76.6% |
-| pp512 @ d32768 | 2,971 | 559 | 570 | 16,317 | 3.5% |
-| tg128 @ d32768 | 74.9 | 39.9 | 80.7 | 107.2 | 75.3% |
-| pp512 @ d131072 | 1,816 | 214 | 221 | 13,880 | 1.6% |
-| tg128 @ d131072 | 52.2 | 23.0 | 75.4 | 105.3 | 71.6% |
+| pp512 | 3,671 | 3,473 | 0.95x | 21,189 | 16.4% |
+| tg128 | 87.8 | 84.4 | 0.96x | 108.3 | 77.9% |
+| pp512 @ d8192 | 3,544 | 2,746 | 0.77x | 17,066 | 16.1% |
+| tg128 @ d8192 | 84.1 | 82.3 | 0.98x | 107.7 | 76.4% |
+| pp512 @ d32768 | 2,971 | 2,454 | 0.83x | 16,317 | 15.0% |
+| tg128 @ d32768 | 74.9 | 80.3 | 1.07x | 107.2 | 74.9% |
+| pp512 @ d131072 | 1,816 | 1,741 | 0.96x | 13,880 | 12.5% |
+| tg128 @ d131072 | 52.2 | 74.4 | 1.42x | 105.3 | 70.7% |
 
 27B, tokens per second (2026-12-01). The rows compare Qwen3.8-27B with Mallard 27B, both UD-Q4_K_XL; Mallard's
 weights are 123 MB smaller:
 
-| test | stock llama.cpp, Qwen3.8-27B | this fork, blocked prefill | this fork, fused decode ops | absolute max, Mallard 27B | fork % of max |
+| test | stock llama.cpp, Qwen3.8-27B | this fork, Mallard 27B | fork vs stock | absolute max, Mallard 27B | fork % of max |
 |---|---|---|---|---|---|
-| pp512 | 1,227 | 1,159 | 1,173 | 6,045 | 19.4% |
-| tg128 | 30.0 | 28.0 | 28.7 | 34.6 | 82.8% |
-| pp512 @ d8192 | 1,173 | 641 | 672 | 5,024 | 13.4% |
-| tg128 @ d8192 | 29.1 | 17.4 | 28.4 | 34.5 | 82.4% |
-| pp512 @ d32768 | 978 | 211 | 217 | 4,891 | 4.4% |
-| tg128 @ d32768 | 27.0 | 15.0 | 28.1 | 34.4 | 81.6% |
-| pp512 @ d131072 | 578 | 103 | 106 | 4,426 | 2.4% |
-| tg128 @ d131072 | 20.7 | 9.7 | 27.0 | 34.0 | 79.5% |
+| pp512 | 1,227 | 1,145 | 0.93x | 6,045 | 18.9% |
+| tg128 | 30.0 | 28.5 | 0.95x | 34.6 | 82.4% |
+| pp512 @ d8192 | 1,173 | 933 | 0.80x | 5,024 | 18.6% |
+| tg128 @ d8192 | 29.1 | 28.1 | 0.96x | 34.5 | 81.4% |
+| pp512 @ d32768 | 978 | 881 | 0.90x | 4,891 | 18.0% |
+| tg128 @ d32768 | 27.0 | 27.8 | 1.03x | 34.4 | 80.8% |
+| pp512 @ d131072 | 578 | 737 | 1.27x | 4,426 | 16.6% |
+| tg128 @ d131072 | 20.7 | 26.7 | 1.29x | 34.0 | 78.5% |
 
-"fork % of max" is for the fused decode ops column. The fused ops are decode-only: the same-run 9B blocked-prefill
-build gave pp512 1,836 / 571 / 221 and tg128 49.0 / 39.8 / 23.0 at 8k / 32k / 131k, so the prefill differences
-between the two fork columns are run-to-run spread.
+**Where the fork stands.** Decode is within 5% of stock llama.cpp on stock Qwen up to 8k and faster from 32k on
+(1.42x on the 9B and 1.29x on the 27B at 131k), because each token reads only the 4,096 selected cache rows. Prefill
+is 77-96% of stock on the 9B and 80% to 1.27x on the 27B. A whole 32k-token prompt prefills in 11.9 s on the 9B
+(`llama-bench -p 32768`: 2,744 tok/s). Before the fused ops, the same build ran decode at 49 / 40 / 23 tok/s and
+prefill at 1,759 / 559 / 214 tok/s at 8k / 32k / 131k on the 9B.
 
-**Where the fork stands.** With the fused decode ops, decode is at parity with stock llama.cpp on stock Qwen at 8k
-(within run-to-run spread) and faster from 32k on: 9B 1.08x at 32k and 1.44x at 131k, 27B 1.04x and 1.31x. At depth 0,
-before the indexer runs, it is about 4% slower. Prefill is still slower at every depth. What remains:
+What is left, all for a later release:
 
-1. **Decode overhead in each converted layer: fixed by the fused decode ops.** At 8k the blocked-prefill build
-   decoded 35 tok/s slower than stock. That gap was not cache reads but stock-op plumbing:
-   - casting the q8_0 indexer keys to f32;
-   - a CUB top-k over all scores;
-   - a separate gather, dequant, matmul, softmax and matmul for the 4,096 selected rows.
-
-   `ggml_mallard_indexer_topk` reads the stored keys directly and `ggml_mallard_sparse_attn` reads the selected q4_1
-   rows in one kernel (section 1.2). The decode-side cost that is left at 8k is next.
-2. **Prefill is built from stock ops.** Prefill runs in blocks of prompt rows, so its scratch memory is bounded
-   (section 1.2): a dense read of the whole cache while a block of at least 16 rows fits a 256 MB score budget, and a
-   gather of each row's 4,096 selected latent rows beyond that. The gather made pp512 at 131k 1.4x (9B) and 1.6x
-   (27B) faster than the old one-shot whole-cache read, and the bounded blocks cost 6-12% at 8k-32k (old read on the
-   same build: 9B 1,905 / 632, 27B 682 / 233 tok/s at 8k / 32k). Both reads still materialize f32 rows and scores
-   in global memory. Fix: one fused sparse-attention kernel that reads the q4_1 rows directly.
+1. **Prefill compute.** Prefill runs at 12-19% of the A40 limit. At depth 0 the fork is within 7% of stock, and stock
+   is at a similar share of its own limit, so most of that gap is in the ops Mallard shares with Qwen (weight GEMMs,
+   Gated-DeltaNet). With depth, the indexer and the sparse read add to it.
+2. **Decode overhead.** Decode is at 71-82% of the limit; the rest is per-layer launch and small-op overhead.
 3. **Speculative verify rows each run their own top-k.** Fix: score the 2-4 verify rows in one indexer pass.
 
 ### Absolute max
@@ -773,7 +761,8 @@ A40, UD-Q4_K_XL target, Q8_0 head, greedy, 9 prompts (3 code, 3 prose, 3 tool-ca
          6.9e-3), and at 32k it is dominated by item 9.
        - Against the HF release's prefill, the gathered decode is as close as the whole-cache one: steps
          128-256 at 32k give KL 1.6e-2 for both, the Q4-weights level.
-     - **(b) Prefill:** query sub-blocking, or an un-absorbed K/V rebuild into flash attention (~1-2 days).
+     - **(b) Prefill: done.** Blocked prefill bounds the scratch memory (§1.2), and the fused prefill ops read the q4_1
+       cache directly (§1.2 "Fused prefill ops"; speed in [Performance](#performance)).
      - **(c) Fused indexer and sparse read: done** (§1.2 "Fused decode ops"; speed in §6).
 2. **FP8 indexer keys.** The emulation exists as an opt-in parity mode (`fp8emu`, §1.3). If the real-model G2 rule
    fails, the fix is a 1-byte GGML FP8 E4M3 type (row = 128 codes + fp16 σ = 130 B), which needs set_rows and
