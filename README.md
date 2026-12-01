@@ -23,12 +23,28 @@ This fork adds `LLM_ARCH_MALLARD` for Obit Mallard 1.0 (9B; the 27B uses the sam
 with its full-attention layers converted to an MLA latent cache read through a DSA lightning indexer (top-4096 keys).
 The design, parity numbers and quantization rules are in [MALLARD.md](MALLARD.md).
 
-**Status (2026-11-29): beta.**
-- **CPU:** the tiny-model parity gate passes.
-- **9B on H100 (CUDA):** decode-vs-prefill (G3) passes, and the q8_0 indexer-key default is kept.
-- **Port exactness bar (G1): missed.** fp8emu KL vs the release is 1.6e-3 at 8k and 2.2e-3 at 32k. That is the
-  release's own level against itself at a different prefill chunking (1.9e-3 / 2.1e-3), but above the bar derived from
-  the qwen35 floor. Expect 4-bit latent noise of that size; FORMAT.md §8 has the reference's own floors.
+**Status (2026-12-01): beta, Mallard 1.0.** Correct as far as we have tested it; not yet speed-optimized.
+
+Release checks, run on an NVIDIA A40 with both sizes at UD-Q4_K_XL:
+
+| check | 9B | 27B |
+|---|---|---|
+| wikitext-2 perplexity at 8k / 32k context, this fork on Mallard | 6.79 / 7.11 | 6.36 / 6.31 |
+| same, stock llama.cpp on stock Qwen (3.5-9B / 3.8-27B) | 6.97 / 7.29 | 6.69 / 6.46 |
+| passcode found at 10% / 50% / 90% of a long prompt | 3 / 3 at 101k tokens | 3 / 3 at 64k tokens |
+| llama-server defaults (4 slots, unified KV), 4 concurrent long prompts | each slot correct, same answers as `-np 1` | same |
+
+- **A new user's path:** a fresh clone, the build command below, and `llama-server -m <gguf>` with nothing else.
+  - This works for both sizes on the real card and on simulated 24 / 16 / 12 GB cards. llama.cpp shrinks the context
+    automatically to fit (27B on 24 GB: 61k with the default 4 slots).
+  - llama-completion, llama-cli, llama-bench, llama-perplexity, llama-imatrix and llama-quantize have been run.
+- **CPU:** the tiny-model parity gate passes. Real-model CPU speed is untested.
+- **Other backends:** Metal, Vulkan, ROCm and SYCL are untested. The graph uses only stock ggml ops, but some (top-k
+  over the whole cache) may fall back to the CPU there.
+- **Port exactness (strict bar G1): missed.** fp8emu KL vs the HF release is 1.6e-3 at 8k and 2.2e-3 at 32k (9B,
+  H100). That is above the bar derived from the qwen35 floor, but it is the release's own level against itself at a
+  different prefill chunking (1.9e-3 / 2.1e-3). Expect 4-bit latent noise of that size; FORMAT.md §8 has the
+  reference's own floors. Decode-vs-prefill (G3) passes on the H100.
 - **Speed (A40, 9B UD-Q4_K_XL, `-ngl 99`):** slower than stock llama.cpp on stock Qwen today. The full table, with
   stock llama.cpp, this fork and the hardware limit side by side, is in
   [MALLARD.md, Performance](MALLARD.md#performance).
@@ -37,16 +53,17 @@ The design, parity numbers and quantization rules are in [MALLARD.md](MALLARD.md
   - Decode reads only the top-4096 selected latent rows (the decode gather, on by default;
     `LLAMA_MALLARD_DECODE_GATHER=0` restores the whole-cache read, 8.8 tok/s at 32k).
   - Long-context prefill still reads the whole cache: pp512 at 8k / 32k / 131k depth is 1,759 / 560 / 158 tok/s.
-  - Fused decode kernels and sparse prefill are in progress.
+  - Several server slots share one cache, and every decode step currently scans all of it. So 4 busy slots give about
+    the same total throughput as 1.
+  - Fused decode kernels and sparse prefill are in progress (Mallard 1.1).
 - **Long-context logit checks:** a few copy-heavy positions are very sensitive to engine noise, in the HF release too.
   A chunk-size change alone moves the release's own logits by KL 0.36 on one 32k row. Compare engines over several
   rows (MALLARD.md section 7, item 9).
 - **Speculative decoding:** Qwen's own MTP head drafts for Mallard unchanged (1.33x on the 9B, 1.80x on the 27B on
-  an A40; MALLARD.md section 6.1).
-- **Not supported:** flash attention (forced off), context shift / K-shift.
-- **Untested:** multi-sequence / unified KV and session save / restore.
-- Only llama-completion, llama-server (/v1/chat/completions), llama-perplexity, llama-imatrix, llama-bench and
-  llama-mallard-logits have been run.
+  an A40; MALLARD.md section 6.1). On a 24 GB card with the 27B, add `-np 1`: the default 4 slots leave only about
+  14k of context next to the draft model.
+- **Not supported:** flash attention (forced off for the Mallard layers), context shift / K-shift.
+- **Untested:** session save / restore, multi-GPU splits.
 
 ```sh
 # build (CPU: drop -DGGML_CUDA=ON; sm_86 = RTX 30xx / A40, sm_89 = RTX 40xx, sm_90 = H100)
