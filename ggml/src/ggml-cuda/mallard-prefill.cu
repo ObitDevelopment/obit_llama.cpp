@@ -1028,6 +1028,236 @@ static __global__ void __launch_bounds__(MPF_COMPACT_THREADS) k_mallard_prefill_
     }
 }
 
+// ------------------------------------------------------------------------------------------------ indexer scores
+// GGML_OP_MALLARD_INDEXER_TOPK's scores for prompt-sized ubatches on tensor cores (the top-k select is the decode
+// op's): M = 64 (row, head) pairs (64 / H rows), N = 64-key tiles, K = d. The q8_0 codes enter the MMA as exact f16
+// values; each 32-lane block's partial dot gets a fresh fp32 accumulator and is scaled by its d in fp32. The query
+// rows enter as f16 planes of q 2^e (e per row puts the row max in [2^13, 2^14)): the high plane is exact for a
+// bf16-valued query (the graph's q_I), and a second plane (the residual) is added for the rows of a CTA where it is
+// not, so every product is exact and only the summation order differs from the SIMT kernel's fp32 chains.
+
+static constexpr int MIX_TC_KT  = 64;    // keys per tile
+static constexpr int MIX_TC_NW  = 8;     // warps per CTA, 16 (row, head) pairs each
+static constexpr int MIX_TC_OUT = MIX_TC_KT + 4;
+
+static __device__ __forceinline__ void mpf_ldsm_x4(unsigned (&r)[4], const void * p) {
+#ifdef MPF_AMPERE_DEVICE
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(mpf_smem_addr(p)));
+#else
+    GGML_UNUSED(r); GGML_UNUSED(p);
+    NO_DEVICE_CODE;
+#endif // MPF_AMPERE_DEVICE
+}
+
+// grid n_rows, 128 threads: q [d, H, n_rows] (row stride q_nb2, head stride q_nb1) -> planes [2][n_rows][H d] (f16
+// bits of x 2^e and of the residual), scale 2^-e, and whether the row needs the second plane
+static __global__ void __launch_bounds__(128) k_mallard_ix_q_prep(
+        const char * __restrict__ q, const int64_t q_nb1, const int64_t q_nb2, const int D, const int H, const int n_rows,
+        uint16_t * __restrict__ planes, float * __restrict__ q_scale, int * __restrict__ q_two) {
+    __shared__ float red[4];
+    __shared__ int   two;
+    const int r = blockIdx.x, tid = threadIdx.x, W = H*D;
+    float mx = 0.0f;
+    for (int e = tid; e < W; e += blockDim.x) {
+        const int h = e / D, i = e - h*D;
+        mx = fmaxf(mx, fabsf(reinterpret_cast<const float *>(q + r*q_nb2 + h*q_nb1)[i]));
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    }
+    if ((tid & 31) == 0) {
+        red[tid >> 5] = mx;
+    }
+    if (tid == 0) {
+        two = 0;
+    }
+    __syncthreads();
+    const float amax = fmaxf(fmaxf(red[0], red[1]), fmaxf(red[2], red[3]));
+    int ex = 0;
+    const unsigned be = (__float_as_uint(amax) >> 23) & 0xffu;
+    if (amax > 0.0f && be != 0xffu) {
+        ex = be == 0 ? 100 : min(max(14 - ((int) be - 126), -100), 100);  // amax in [2^(be - 127), 2^(be - 126))
+    }
+    const float sc = __uint_as_float((unsigned) (127 + ex) << 23);  // 2^ex, exact
+    if (tid == 0) {
+        q_scale[r] = __uint_as_float((unsigned) (127 - ex) << 23);
+    }
+    const int64_t plane = (int64_t) n_rows*W;
+    int need = 0;
+    for (int e = tid; e < W; e += blockDim.x) {
+        const int h = e / D, i = e - h*D;
+        const float x = __fmul_rn(reinterpret_cast<const float *>(q + r*q_nb2 + h*q_nb1)[i], sc);
+        const unsigned hi = mpf_f16_bits(x);
+        const float r1 = __fsub_rn(x, mpf_f16_val(hi));
+        need |= r1 != 0.0f;
+        planes[(int64_t) r*W + e]         = (uint16_t) hi;
+        planes[plane + (int64_t) r*W + e] = (uint16_t) mpf_f16_bits(r1);
+    }
+    if (need) {
+        two = 1;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        q_two[r] = two;
+    }
+}
+
+// grid (ceil(n_kv / kb), ceil(n_rows / (MIX_TC_NW*16 / HI))), MIX_TC_NW warps; q8_0 key rows are contiguous (k_nb2 = RB)
+template <int HI, int KD>
+static __global__ void __launch_bounds__(MIX_TC_NW*32) k_mallard_ix_score_tc(
+        const uint8_t * __restrict__ k, const int n_kv, const int kb,
+        const uint16_t * __restrict__ planes, const float * __restrict__ q_scale, const int * __restrict__ q_two, const int n_rows,
+        const char * __restrict__ mask, const int64_t m_nb1, const int mask_f16, float * __restrict__ scores) {
+#ifdef MPF_AMPERE_DEVICE
+    constexpr int D = KD*16, RW = 16/HI, RT = MIX_TC_NW*RW, CS = D + 8, NB = D/32, RB = NB*34, W = HI*D;
+    constexpr int STAGE_B = (MIX_TC_KT*RB + 15)/16*16;
+    extern __shared__ __align__(16) unsigned char smem[];
+    uint8_t  * stage = smem;
+    uint16_t * codes = reinterpret_cast<uint16_t *>(smem + STAGE_B);
+    float    * dsc   = reinterpret_cast<float *>(codes + MIX_TC_KT*CS);
+    float    * sout  = dsc + MIX_TC_KT*NB;
+
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, gq = lane >> 2, tq = lane & 3;
+    const int row0 = blockIdx.y*RT;
+    const int kb0 = blockIdx.x*kb, kb1 = min(kb0 + kb, n_kv);
+    const int two = __syncthreads_or(tid < RT && row0 + tid < n_rows && q_two[row0 + tid] != 0);
+
+    // A fragments (query planes) and the rows' scales, in registers for the whole CTA
+    unsigned aF[2][KD][4];
+    float qs[2];
+    const int64_t plane = (int64_t) n_rows*W;
+#pragma unroll
+    for (int hh = 0; hh < 2; ++hh) {
+        const int m = gq + hh*8, row = row0 + warp*RW + m/HI, j = m % HI;
+        const bool ok = row < n_rows;
+        qs[hh] = ok ? q_scale[row] : 0.0f;
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+#pragma unroll
+            for (int ks = 0; ks < KD; ++ks) {
+                const uint16_t * qp = planes + p*plane + (int64_t) (ok ? row : 0)*W + j*D + ks*16 + 2*tq;
+                aF[p][ks][hh]     = ok && (p == 0 || two) ? *reinterpret_cast<const unsigned *>(qp)     : 0u;
+                aF[p][ks][hh + 2] = ok && (p == 0 || two) ? *reinterpret_cast<const unsigned *>(qp + 8) : 0u;
+            }
+        }
+    }
+
+    constexpr int NCH = MIX_TC_KT*RB/16;  // 16-B chunks of a full tile
+    auto load_tile = [&](const int k0) {
+        const int64_t valid = (int64_t) (min(k0 + MIX_TC_KT, n_kv) - k0)*RB;
+        const uint8_t * src0 = k + (int64_t) k0*RB;
+        for (int c = tid; c < NCH; c += blockDim.x) {
+            const int64_t rem = valid - (int64_t) c*16;
+            const int nb = rem <= 0 ? 0 : (rem >= 16 ? 16 : (int) rem);
+            mpf_cp_async16(stage + c*16, nb > 0 ? src0 + c*16 : k, nb);
+        }
+        mpf_cp_async_commit();
+    };
+
+    load_tile(kb0);
+    for (int k0 = kb0; k0 < kb1; k0 += MIX_TC_KT) {
+        mpf_cp_async_wait<0>();
+        __syncthreads();
+        // int8 codes -> exact f16 values, block scales -> fp32
+        for (int i = tid; i < MIX_TC_KT*(D/2); i += blockDim.x) {
+            const int kk = i / (D/2), e2 = 2*(i - kk*(D/2)), b = e2 >> 5;
+            const uint8_t * cp = stage + kk*RB + b*34 + 2 + (e2 & 31);
+            const __half2 h = __halves2half2(__int2half_rn((int) (int8_t) cp[0]), __int2half_rn((int) (int8_t) cp[1]));
+            *reinterpret_cast<__half2 *>(codes + kk*CS + e2) = h;
+        }
+        for (int i = tid; i < MIX_TC_KT*NB; i += blockDim.x) {
+            const int kk = i / NB, b = i - kk*NB;
+            dsc[i] = __half2float(*reinterpret_cast<const half *>(stage + kk*RB + b*34));
+        }
+        __syncthreads();
+        if (k0 + MIX_TC_KT < kb1) {
+            load_tile(k0 + MIX_TC_KT);
+        }
+
+        float tot[8][4];
+#pragma unroll
+        for (int ni = 0; ni < 8; ++ni) {
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                tot[ni][c] = 0.0f;
+            }
+        }
+#pragma unroll
+        for (int b = 0; b < NB; ++b) {
+            float acc[8][4];
+#pragma unroll
+            for (int ni = 0; ni < 8; ++ni) {
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    acc[ni][c] = 0.0f;
+                }
+            }
+#pragma unroll
+            for (int ks = 2*b; ks < 2*b + 2; ++ks) {
+#pragma unroll
+                for (int nj = 0; nj < 4; ++nj) {
+                    unsigned bf[4];
+                    mpf_ldsm_x4(bf, codes + (nj*16 + (lane & 7) + (lane >> 4)*8)*CS + ks*16 + ((lane >> 3) & 1)*8);
+                    if (two) {
+                        mpf_mma16816(acc[2*nj],     aF[1][ks], bf[0], bf[1]);
+                        mpf_mma16816(acc[2*nj + 1], aF[1][ks], bf[2], bf[3]);
+                    }
+                    mpf_mma16816(acc[2*nj],     aF[0][ks], bf[0], bf[1]);
+                    mpf_mma16816(acc[2*nj + 1], aF[0][ks], bf[2], bf[3]);
+                }
+            }
+#pragma unroll
+            for (int ni = 0; ni < 8; ++ni) {
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const int col = ni*8 + 2*tq + (c & 1);
+                    tot[ni][c] = __fmaf_rn(acc[ni][c], dsc[col*NB + b], tot[ni][c]);
+                }
+            }
+        }
+        // epilogue: dot = tot 2^-e, ReLU, heads summed in head order
+#pragma unroll
+        for (int hh = 0; hh < 2; ++hh) {
+            const int m = gq + hh*8, lr = m/HI, j = m % HI;
+#pragma unroll
+            for (int ni = 0; ni < 8; ++ni) {
+#pragma unroll
+                for (int e = 0; e < 2; ++e) {
+                    const int col = ni*8 + 2*tq + e;
+                    const float dot  = __fmul_rn(tot[ni][hh*2 + e], qs[hh]);
+                    const float term = dot > 0.0f ? dot : 0.0f;
+                    float I = 0.0f;
+#pragma unroll
+                    for (int jj = 0; jj < HI; ++jj) {
+                        const int src = ((lr*HI + jj - hh*8) << 2) | tq;
+                        I = __fadd_rn(I, HI == 1 ? term : __shfl_sync(0xffffffffu, term, src));
+                    }
+                    if (j == 0) {
+                        sout[(warp*RW + lr)*MIX_TC_OUT + col] = I;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        for (int i = tid; i < RT*MIX_TC_KT; i += blockDim.x) {
+            const int lr = i / MIX_TC_KT, c = i - lr*MIX_TC_KT;
+            const int row = row0 + lr, s = k0 + c;
+            if (row < n_rows && s < n_kv) {
+                const char * mr = mask + row*m_nb1;
+                const float mv = mask_f16 ? __half2float(reinterpret_cast<const half *>(mr)[s]) : reinterpret_cast<const float *>(mr)[s];
+                scores[(int64_t) row*n_kv + s] = __fadd_rn(sout[lr*MIX_TC_OUT + c], mv);
+            }
+        }
+    }
+#else
+    GGML_UNUSED(k); GGML_UNUSED(n_kv); GGML_UNUSED(kb); GGML_UNUSED(planes); GGML_UNUSED(q_scale); GGML_UNUSED(q_two); GGML_UNUSED(n_rows);
+    GGML_UNUSED(mask); GGML_UNUSED(m_nb1); GGML_UNUSED(mask_f16); GGML_UNUSED(scores);
+    NO_DEVICE_CODE;
+#endif // MPF_AMPERE_DEVICE
+}
+
 // ------------------------------------------------------------------------------------------------ host
 
 static int mallard_prefill_attn_mode() {
@@ -1218,4 +1448,90 @@ bool ggml_cuda_mallard_sparse_attn_prefill(ggml_backend_cuda_context & ctx, ggml
     }
     CUDA_CHECK(cudaGetLastError());
     return true;
+}
+
+// ------------------------------------------------------------------------------------------------ indexer host
+
+static bool mallard_ix_tc_enabled() {
+    // GGML_CUDA_MALLARD_IX_TC=0: the SIMT score kernel (the decode op's exact fp32 chains) for every ubatch
+    static const bool on = [] {
+        const char * v = getenv("GGML_CUDA_MALLARD_IX_TC");
+        return !(v && *v && atoi(v) == 0);
+    }();
+    return on;
+}
+
+static size_t mix_tc_smem(const int D, const int HI) {
+    const int NB = D/32, RB = NB*34;
+    return (size_t) (MIX_TC_KT*RB + 15)/16*16 + (size_t) MIX_TC_KT*(D + 8)*2 + (size_t) MIX_TC_KT*NB*4 +
+           (size_t) (MIX_TC_NW*16/HI)*MIX_TC_OUT*4;
+}
+
+bool ggml_cuda_mallard_ix_score_prefill_supported(int device, const ggml_tensor * q, const ggml_tensor * k) {
+    const int cc = ggml_cuda_info().devices[device].cc;
+    if (!mallard_ix_tc_enabled() || !ampere_mma_available(cc) || !cp_async_available(cc)) {
+        return false;
+    }
+    const int64_t D = q->ne[0], HI = q->ne[1];
+    if (k->type != GGML_TYPE_Q8_0 || (D != 64 && D != 128) || (HI != 1 && HI != 2 && HI != 4 && HI != 8)) {
+        return false;
+    }
+    if (k->nb[2] != (size_t) (D/32*34) || ((uintptr_t) k->data) % 16 != 0) {
+        return false;
+    }
+    return mix_tc_smem((int) D, (int) HI) <= ggml_cuda_info().devices[device].smpbo;
+}
+
+template <int HI, int KD>
+static void mix_tc_launch(const dim3 grid, const size_t smem, cudaStream_t stream, const uint8_t * k, const int n_kv, const int kb,
+        const uint16_t * planes, const float * q_scale, const int * q_two, const int n_rows,
+        const char * mask, const int64_t m_nb1, const int mask_f16, float * scores) {
+    static size_t attr_set[GGML_CUDA_MAX_DEVICES] = {};
+    mpf_smem_attr((const void *) k_mallard_ix_score_tc<HI, KD>, attr_set, smem);
+    k_mallard_ix_score_tc<HI, KD><<<grid, MIX_TC_NW*32, smem, stream>>>(k, n_kv, kb, planes, q_scale, q_two, n_rows, mask, m_nb1, mask_f16, scores);
+}
+
+template <int HI>
+static void mix_tc_launch_d(const int D, const dim3 grid, const size_t smem, cudaStream_t stream, const uint8_t * k, const int n_kv, const int kb,
+        const uint16_t * planes, const float * q_scale, const int * q_two, const int n_rows,
+        const char * mask, const int64_t m_nb1, const int mask_f16, float * scores) {
+    if (D == 64) {
+        mix_tc_launch<HI, 4>(grid, smem, stream, k, n_kv, kb, planes, q_scale, q_two, n_rows, mask, m_nb1, mask_f16, scores);
+    } else {
+        mix_tc_launch<HI, 8>(grid, smem, stream, k, n_kv, kb, planes, q_scale, q_two, n_rows, mask, m_nb1, mask_f16, scores);
+    }
+}
+
+void ggml_cuda_mallard_ix_score_prefill(ggml_backend_cuda_context & ctx, const ggml_tensor * q, const ggml_tensor * k,
+        const ggml_tensor * mask, float * scores) {
+    const int D = (int) q->ne[0], HI = (int) q->ne[1], n_rows = (int) q->ne[2], n_kv = (int) k->ne[2];
+    cudaStream_t stream = ctx.stream();
+    ggml_cuda_pool & pool = ctx.pool();
+    ggml_cuda_pool_alloc<uint16_t> planes (pool, (size_t) 2*n_rows*HI*D);
+    ggml_cuda_pool_alloc<float>    q_scale(pool, (size_t) n_rows);
+    ggml_cuda_pool_alloc<int>      q_two  (pool, (size_t) n_rows);
+
+    k_mallard_ix_q_prep<<<n_rows, 128, 0, stream>>>((const char *) q->data, q->nb[1], q->nb[2], D, HI, n_rows,
+            planes.get(), q_scale.get(), q_two.get());
+    CUDA_CHECK(cudaGetLastError());
+
+    // keys per CTA: whole 64-key tiles, as many as still give every SM two CTAs (each CTA re-reads its keys once)
+    const int rt = MIX_TC_NW*16/HI, ry = (n_rows + rt - 1)/rt, nsm = ggml_cuda_info().devices[ctx.device].nsm;
+    int kb = 4096;
+    while (kb > MIX_TC_KT && (int64_t) ((n_kv + kb - 1)/kb)*ry < 2*nsm) {
+        kb /= 2;
+    }
+    const dim3   grid((n_kv + kb - 1)/kb, ry);
+    const size_t smem = mix_tc_smem(D, HI);
+    const uint8_t * kd = (const uint8_t *) k->data;
+    const char * md = (const char *) mask->data;
+    const int m_f16 = mask->type == GGML_TYPE_F16;
+    switch (HI) {
+        case 1: mix_tc_launch_d<1>(D, grid, smem, stream, kd, n_kv, kb, planes.get(), q_scale.get(), q_two.get(), n_rows, md, mask->nb[1], m_f16, scores); break;
+        case 2: mix_tc_launch_d<2>(D, grid, smem, stream, kd, n_kv, kb, planes.get(), q_scale.get(), q_two.get(), n_rows, md, mask->nb[1], m_f16, scores); break;
+        case 4: mix_tc_launch_d<4>(D, grid, smem, stream, kd, n_kv, kb, planes.get(), q_scale.get(), q_two.get(), n_rows, md, mask->nb[1], m_f16, scores); break;
+        case 8: mix_tc_launch_d<8>(D, grid, smem, stream, kd, n_kv, kb, planes.get(), q_scale.get(), q_two.get(), n_rows, md, mask->nb[1], m_f16, scores); break;
+        default: GGML_ABORT("mallard indexer prefill: unsupported head count %d", HI);
+    }
+    CUDA_CHECK(cudaGetLastError());
 }

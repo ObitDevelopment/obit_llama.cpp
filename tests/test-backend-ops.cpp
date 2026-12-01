@@ -33,6 +33,7 @@
 #include <ctime>
 #include <future>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -8055,17 +8056,37 @@ struct test_mallard_indexer_topk : public test_case {
         return VARS_TO_STR7(d, nh, kv, nr, top_k, type_K, type_M);
     }
 
-    // the CPU and CUDA ops do the same fp32 operations in the same order: the selected cells must be identical
+    // the CPU and CUDA ops do the same fp32 operations in the same order: the selected cells must be identical.
+    // Prompt-sized batches (nr > 8) may score on tensor cores (same products, another summation order): there a cell
+    // whose score sits within rounding of a row's k-th value may swap with its neighbour, so the measure is the
+    // fraction of selected cells not in the reference set.
+    bool prefill() const {
+        return nr > 8;
+    }
+
     double max_err() override {
-        return 0.0;
+        return prefill() ? 1e-3 : 0.0;
     }
 
     double err(const float * a, const float * b, size_t n) override {
-        double diff = 0.0;
-        for (size_t i = 0; i < n; ++i) {
-            diff += a[i] != b[i] ? 1.0 : 0.0;
+        if (!prefill()) {
+            double diff = 0.0;
+            for (size_t i = 0; i < n; ++i) {
+                diff += a[i] != b[i] ? 1.0 : 0.0;
+            }
+            return diff;
         }
-        return diff;
+        const size_t kk = n / nr;
+        size_t miss = 0;
+        for (size_t r = 0; r < (size_t) nr; ++r) {
+            std::vector<float> ra(a + r*kk, a + (r + 1)*kk), rb(b + r*kk, b + (r + 1)*kk);
+            std::sort(ra.begin(), ra.end());
+            std::sort(rb.begin(), rb.end());
+            std::vector<float> common;
+            std::set_intersection(ra.begin(), ra.end(), rb.begin(), rb.end(), std::back_inserter(common));
+            miss += kk - common.size();
+        }
+        return (double) miss / (double) n;
     }
 
     test_mallard_indexer_topk(int64_t d = 128, int64_t nh = 4, int64_t kv = 8192, int64_t nr = 1, int top_k = 4096,
@@ -11098,8 +11119,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mallard_sparse_attn(1024, 16, 4, 64, 3000, 1000, 64));
     test_cases.emplace_back(new test_mallard_sparse_attn(640,  24, 4, 64, 3000, 1000, 64));
     test_cases.emplace_back(new test_mallard_sparse_attn(512,   8, 4, 64, 2000, 600,  20));
-    // mallard_indexer_topk with prompt-sized ubatches (CUDA: the rows go in chunks of a bounded score buffer at 131k)
+    // mallard_indexer_topk with prompt-sized ubatches (CUDA: tensor-core scores for q8_0 keys; the rows go in chunks
+    // of a bounded score buffer at 131k)
     test_cases.emplace_back(new test_mallard_indexer_topk(128, 4, 8192,   300, 4096));
+    test_cases.emplace_back(new test_mallard_indexer_topk(128, 4, 8197,   33,  4096, GGML_TYPE_Q8_0, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_mallard_indexer_topk(128, 4, 5000,   70,  1000, GGML_TYPE_F32));
+    test_cases.emplace_back(new test_mallard_indexer_topk(64,  8, 20000,  40,  512));
+    test_cases.emplace_back(new test_mallard_indexer_topk(128, 1, 3000,   130, 600));
     test_cases.emplace_back(new test_mallard_indexer_topk(128, 4, 131072, 520, 4096));
 
     return test_cases;

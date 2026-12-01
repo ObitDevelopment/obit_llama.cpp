@@ -904,6 +904,9 @@ void ggml_cuda_mallard_indexer_topk(ggml_backend_cuda_context & ctx, ggml_tensor
     ggml_cuda_pool_alloc<unsigned> ws(pool, (size_t) rows_per_launch*MTK_WS_ROW);
     unsigned * wsp = ws.get();
 
+    // prompt-sized ubatches score on tensor cores where that kernel serves the cache
+    const bool tc = n_rows > MALLARD_PF_MIN_ROWS && ggml_cuda_mallard_ix_score_prefill_supported(ctx.device, q, k);
+
     for (int c0 = 0; c0 < n_rows; c0 += rows_per_chunk) {
         const int nc = std::min(rows_per_chunk, n_rows - c0);
         // this chunk's query and mask rows, as views
@@ -916,7 +919,10 @@ void ggml_cuda_mallard_indexer_topk(ggml_backend_cuda_context & ctx, ggml_tensor
 
         // the score kernel zeroes the first top-k launch's workspace
         const int ws_n = std::min(nc, rows_per_launch)*MTK_WS_ROW;
-        switch (H) {
+        if (tc) {
+            CUDA_CHECK(cudaMemsetAsync(wsp, 0, (size_t) ws_n*sizeof(unsigned), stream));
+            ggml_cuda_mallard_ix_score_prefill(ctx, &qc, k, &mc, scores.get());
+        } else switch (H) {
             case 1: mallard_ix_score_launch<1>(&qc, k, &mc, scores.get(), wsp, ws_n, stream); break;
             case 2: mallard_ix_score_launch<2>(&qc, k, &mc, scores.get(), wsp, ws_n, stream); break;
             case 4: mallard_ix_score_launch<4>(&qc, k, &mc, scores.get(), wsp, ws_n, stream); break;
