@@ -20,6 +20,8 @@
 #include <stdexcept>
 #include <string>
 
+int64_t llama_mallard_prefill_block(); // src/models/mallard.cpp
+
 //
 // llama_context
 //
@@ -2321,6 +2323,12 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         model.arch == LLM_ARCH_MINIMAX_M3 ||
         model.arch == LLM_ARCH_HY_V4) {
         res = std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
+        if (model.arch == LLM_ARCH_MALLARD) {
+            // the prefill gather builds ~64 nodes per block of query rows in every converted (full-attention) layer
+            const uint32_t n_conv = model.hparams.n_layer() / 4 + 1;
+            const uint32_t n_blk  = n_tokens / (uint32_t) std::max<int64_t>(1, llama_mallard_prefill_block()) + 1;
+            res += 64u * n_conv * n_blk;
+        }
     } else if (model.arch == LLM_ARCH_DFLASH && model.hparams.dflash_selector_rank > 0) {
         // DFlash2's convolutions and selector are shape work rather than matmuls,
         // so they cost ~8.6 nodes per tensor against ~5.9 for a plain DFlash draft

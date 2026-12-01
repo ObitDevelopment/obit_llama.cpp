@@ -2345,6 +2345,8 @@ struct llama_model_qwen35 : public llama_model_base {
 // read through a DSA lightning indexer. GDN layers, MLP and embeddings are Qwen3.5's.
 // LLAMA_MALLARD_IX_CACHE=fp8emu: indexer keys in FORMAT.md's FP8 E4M3 + fp16 scale, emulated and held in f32
 bool llama_mallard_ix_fp8emu();
+// LLAMA_MALLARD_PREFILL_BLOCK: query rows per block of the prefill gather (default 8); sizes the graph too
+int64_t llama_mallard_prefill_block();
 
 struct llama_model_mallard : public llama_model_qwen35 {
     llama_model_mallard(const struct llama_model_params & params) : llama_model_qwen35(params) {}

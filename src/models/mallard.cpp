@@ -309,6 +309,28 @@ static bool mallard_act_bf16(const ggml_tensor * w) {
 // whole-cache read (logits equal up to fp reordering). LLAMA_MALLARD_DECODE_GATHER=0 keeps the whole-cache read.
 static constexpr int64_t MALLARD_GATHER_MAX_TOKENS = 8;
 
+// Prefill gather: ubatches of more than MALLARD_GATHER_MAX_TOKENS rows (one sequence, n_kv > k) run the same gathered
+// read in blocks of LLAMA_MALLARD_PREFILL_BLOCK query rows (default 8): per block, the indexer scores, the top-k, the
+// k selected latent rows per row and the absorbed read over them. Transient memory is O(block x k), not O(ubatch x n_kv)
+// as in the whole-cache read (fp32 scores for every cached key: ~8 GiB at 262k for the 27B), and each query reads k keys
+// instead of n_kv. LLAMA_MALLARD_PREFILL_GATHER=0 keeps the whole-cache read for prefill.
+static bool mallard_prefill_gather() {
+    static const bool on = [] {
+        const char * v = getenv("LLAMA_MALLARD_PREFILL_GATHER");
+        return !(v && *v && atoi(v) == 0);
+    }();
+    return on;
+}
+
+int64_t llama_mallard_prefill_block() {
+    static const int64_t b = [] {
+        const char * v = getenv("LLAMA_MALLARD_PREFILL_BLOCK");
+        const int64_t n = (v && *v) ? atoll(v) : 8;
+        return n > 0 ? n : 8;
+    }();
+    return b;
+}
+
 static bool mallard_decode_gather() {
     static const bool on = [] {
         const char * v = getenv("LLAMA_MALLARD_DECODE_GATHER");
@@ -432,6 +454,132 @@ ggml_tensor * llama_model_mallard::graph::build_layer_attn_mla(
     const int64_t n_tps = n_tokens / ns;
 
     ggml_tensor * kq_mask = inp_attn->get_kq_mask(); // [n_kv, n_tps, 1, ns]
+
+    if (n_kv > (int64_t) hparams.indexer_top_k && ns == 1 && n_tps > MALLARD_GATHER_MAX_TOKENS &&
+            mallard_decode_gather() && mallard_prefill_gather()) {
+        // ------------------------------------------------------------ prefill gather, in blocks of query rows
+        // Per block: the indexer and top-k exactly as below (same ops, same tie rule), then the decode gather's read
+        // batched over the block's rows. Nothing here is O(n_tps x n_kv) except the input mask itself.
+        const int64_t k    = hparams.indexer_top_k;
+        const int64_t B    = llama_mallard_prefill_block();
+        const float   kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(hd)) : hparams.f_attention_scale;
+
+        ggml_tensor * ki_all = mctx_idx->get_k(ctx0, il); // [d_idx, 1, n_kv, 1]
+        ki_all = ggml_view_2d(ctx0, ki_all, d_idx, n_kv, ki_all->nb[2], 0);
+        ki_all = mallard_f32(ctx0, ki_all);                // [d_idx, n_kv]
+
+        ggml_tensor * wi = nullptr;
+        if (layer.indexer_proj) {
+            wi = build_lora_mm(layer.indexer_proj, cur);   // [n_idx, n_tokens]
+            cb(wi, "indexer_weights", il);
+        }
+        ggml_tensor * idx1 = layer.indexer_proj ? nullptr : ggml_arange(ctx0, 1.0f, (float) n_kv + 1.0f, 1.0f);
+
+        // q^nope -> latent for every row once: q~ = W_uk,g^T (w[rot:] q^nope)   [r, n_tps, H]
+        ggml_tensor * q_nope = ggml_view_3d(ctx0, q, nope, H, n_tokens, q->nb[1], q->nb[2], ggml_row_size(q->type, rot));
+        q_nope = ggml_mul(ctx0, q_nope, kn_nope);
+        q_nope = ggml_permute(ctx0, q_nope, 0, 2, 1, 3); // [nope, n_tps, H]
+        ggml_tensor * q_lat = ggml_mul_mat(ctx0, layer.wk_b, q_nope);
+        cb(q_lat, "q_lat", il);
+
+        // packed cache rows [ c | k^R ]: the two parts as row views (get_rows reads ne0 elements at each row's start)
+        ggml_tensor * c_rows  = ggml_view_2d(ctx0, k_all, r,       n_kv, k_all->nb[2], 0);
+        ggml_tensor * kr_rows = ggml_view_2d(ctx0, k_all, G * rot, n_kv, k_all->nb[2], ggml_row_size(k_all->type, r));
+        ggml_tensor * s2      = ggml_view_2d(ctx0, s_all, G,       n_kv, s_all->nb[2], 0);   // [G, n_kv]
+
+        ggml_tensor * o_lat = nullptr;
+        for (int64_t t0 = 0; t0 < n_tps; t0 += B) {
+            const int64_t nb = std::min(B, n_tps - t0);
+
+            // mask rows of this block, f32
+            ggml_tensor * m_b = ggml_view_2d(ctx0, kq_mask, n_kv, nb, kq_mask->nb[1], t0*kq_mask->nb[1]);
+            m_b = ggml_cast(ctx0, m_b, GGML_TYPE_F32);                                       // [n_kv, nb]
+
+            // indexer scores I(t, s) = sum_j w_j ReLU(q_I,j(t) . k_I(s))
+            ggml_tensor * qi_b = ggml_view_3d(ctx0, qi, d_idx, n_idx, nb, qi->nb[1], qi->nb[2], t0*qi->nb[2]);
+            ggml_tensor * isc  = ggml_mul_mat(ctx0, ki_all, qi_b);                            // [n_kv, n_idx, nb]
+            ggml_mul_mat_set_prec(isc, GGML_PREC_F32);
+            isc = ggml_relu(ctx0, isc);
+            if (wi) {
+                ggml_tensor * wi_b = ggml_view_3d(ctx0, wi, 1, n_idx, nb, wi->nb[0], wi->nb[1], t0*wi->nb[1]);
+                isc = ggml_mul(ctx0, isc, wi_b);
+            }
+            ggml_tensor * score = nullptr;
+            for (int64_t j = 0; j < n_idx; ++j) {
+                ggml_tensor * sj = ggml_view_3d(ctx0, isc, n_kv, 1, nb, isc->nb[1], isc->nb[2], j*isc->nb[1]);
+                score = score ? ggml_add(ctx0, score, sj) : sj;
+            }
+            score = ggml_reshape_2d(ctx0, ggml_cont(ctx0, score), n_kv, nb);
+            if (idx1) {
+                ggml_tensor * zero = ggml_scale_bias(ctx0, ggml_step(ctx0, score), -1.0f, 1.0f);
+                score = ggml_sub(ctx0, score, ggml_mul(ctx0, zero, idx1));
+            }
+            score = ggml_add(ctx0, score, m_b);
+            cb(score, "indexer_score", il);
+
+            ggml_tensor * top_k = ggml_cont(ctx0, ggml_top_k(ctx0, score, k));               // [k, nb] key cells
+            cb(top_k, "top_k", il);
+            ggml_tensor * idx = ggml_reshape_1d(ctx0, top_k, k*nb);
+
+            // gather the selected rows of every query in the block
+            ggml_tensor * c_g  = ggml_get_rows(ctx0, c_rows,  idx);                           // [r, k*nb] f32
+            ggml_tensor * kr_g = ggml_get_rows(ctx0, kr_rows, idx);                           // [G*rot, k*nb] f32
+            cb(c_g, "latent_gathered", il);
+            c_g  = ggml_reshape_4d(ctx0, c_g, r, k, 1, nb);
+            kr_g = ggml_reshape_4d(ctx0, kr_g, rot, G, k, nb);
+            kr_g = ggml_cont(ctx0, ggml_permute(ctx0, kr_g, 0, 2, 1, 3));                    // [rot, k, G, nb]
+
+            // queries of the block as [., 1, H, nb]
+            ggml_tensor * q_lat_b = ggml_cont(ctx0, ggml_view_4d(ctx0, q_lat, r, 1, H, nb,
+                    q_lat->nb[1], q_lat->nb[2], q_lat->nb[1], t0*q_lat->nb[1]));             // [r, 1, H, nb]
+            ggml_tensor * q_rope_b = ggml_cont(ctx0, ggml_view_4d(ctx0, q, rot, 1, H, nb,
+                    q->nb[2], q->nb[1], q->nb[2], t0*q->nb[2]));                             // [rot, 1, H, nb]
+
+            ggml_tensor * kq = ggml_mul_mat(ctx0, c_g, q_lat_b);                              // [k, 1, H, nb]
+            ggml_mul_mat_set_prec(kq, GGML_PREC_F32);
+
+            // s_g of each selected key, per head: [k, 1, H, nb]
+            ggml_tensor * sg = ggml_get_rows(ctx0, s2, idx);                                  // [G, k*nb]
+            sg = ggml_reshape_3d(ctx0, sg, 1, G, k*nb);
+            sg = ggml_repeat_4d(ctx0, sg, rep, G, k*nb, 1);                                   // [rep, G, k*nb]
+            sg = ggml_reshape_2d(ctx0, sg, H, k*nb);
+            sg = ggml_cont(ctx0, ggml_transpose(ctx0, sg));                                    // [k*nb, H]
+            sg = ggml_reshape_4d(ctx0, sg, k, nb, H, 1);
+            sg = ggml_cont(ctx0, ggml_permute(ctx0, sg, 0, 3, 2, 1));                         // [k, 1, H, nb]
+            kq = ggml_mul(ctx0, kq, sg);
+
+            ggml_tensor * kq_rope = ggml_mul_mat(ctx0, kr_g, q_rope_b);                       // [k, 1, H, nb]
+            ggml_mul_mat_set_prec(kq_rope, GGML_PREC_F32);
+            kq = ggml_add(ctx0, kq, kq_rope);
+            cb(kq, "kq", il);
+
+            // the causal mask at the selected cells
+            ggml_tensor * m_g = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, m_b, 1, n_kv, nb), top_k); // [1, k, nb]
+            m_g = ggml_reshape_4d(ctx0, m_g, k, 1, 1, nb);
+
+            kq = ggml_soft_max_ext(ctx0, kq, m_g, kq_scale, 0.0f);
+            cb(kq, "kq_soft_max", il);
+
+            ggml_tensor * c_t = ggml_cont(ctx0, ggml_transpose(ctx0, c_g));                   // [k, r, 1, nb]
+            ggml_tensor * o_b = ggml_mul_mat(ctx0, c_t, kq);                                  // [r, 1, H, nb]
+            o_b = ggml_cont(ctx0, ggml_permute(ctx0, o_b, 0, 3, 2, 1));                       // [r, nb, H, 1]
+            o_lat = o_lat ? ggml_concat(ctx0, o_lat, o_b, 1) : o_b;
+        }
+        cb(o_lat, "o_lat", il);                                                               // [r, n_tps, H]
+
+        ggml_tensor * o = ggml_mul_mat(ctx0, layer.wv_b, o_lat);
+        o = ggml_permute(ctx0, o, 0, 2, 1, 3);                    // [hd, H, n_tps]
+        o = ggml_cont_2d(ctx0, o, hd * H, n_tokens);
+        cb(o, "attn_pregate", il);
+
+        o = ggml_mul(ctx0, o, ggml_sigmoid(ctx0, gate));
+        cb(o, "attn_gated", il);
+
+        o = build_lora_mm(layer.wo, o, layer.wo_s);
+        cb(o, "attn_output", il);
+        return o;
+    }
+
     if (kq_mask->type != GGML_TYPE_F32) {
         kq_mask = ggml_cast(ctx0, kq_mask, GGML_TYPE_F32);
     }
