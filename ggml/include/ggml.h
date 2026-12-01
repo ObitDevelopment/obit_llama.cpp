@@ -574,6 +574,8 @@ extern "C" {
         GGML_OP_DSV4_HC_COMB,
         GGML_OP_DSV4_HC_PRE,
         GGML_OP_DSV4_HC_POST,
+        GGML_OP_MALLARD_INDEXER_TOPK,
+        GGML_OP_MALLARD_SPARSE_ATTN,
 
         GGML_OP_UNARY,
 
@@ -2627,6 +2629,45 @@ extern "C" {
         struct ggml_tensor  * k,
         struct ggml_tensor  * weights,
         struct ggml_tensor  * mask);
+
+    // Obit Mallard DSA selection for decode / small batches: the lightning-indexer scores and their top-k in one op,
+    // read straight from the indexer key cache (no f32 copy of the cache, no score matrix in the graph).
+    //
+    // q:    [d, n_head, n_rows, ns]  f32 (the roped indexer queries)
+    // k:    [d, 1,      n_kv,   ns]  f32, f16 or q8_0 (the indexer key cache)
+    // mask: [n_kv, n_rows,  1,  ns]  f32 or f16 (0 / -inf, added to the score)
+    // res:  [top_k, n_rows, 1,  ns]  i32: the selected cells in ascending order
+    //
+    // I(t, j) = sum_h relu(q[:, h, t] . k[:, j]) + mask[j, t], with each dot an fp32 fma chain over the d lanes in
+    // order and the head sum in head order (CPU and CUDA give the same bits). The top_k cells by I are selected, -0 equal
+    // to +0 and ties at the k-th value going to the lowest cell. Requires n_kv >= top_k.
+    GGML_API struct ggml_tensor * ggml_mallard_indexer_topk(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * mask,
+        int                   top_k);
+
+    // Obit Mallard absorbed MLA read over the selected keys (decode / small batches).
+    //
+    // q_lat:  [r,   n_rows, H, 1]  f32 (q~ = W_uk^T q_nope per head)
+    // q_rope: [rot, n_rows, H, 1]  f32 (may be a strided view)
+    // kv:     [r + G*rot, n_kv]    q4_1 (or f32) cache rows [c | k_rope_0 .. k_rope_{G-1}]
+    // s:      [G, n_kv]            f32 key-norm scalars
+    // idx:    [k, n_rows]          i32 selected cells (ggml_mallard_indexer_topk)
+    // mask:   [n_kv, n_rows]       f32 or f16 (0 / -inf)
+    // res:    [r, n_rows, H, 1]    f32: o~ = sum_j softmax_j(scale (s_g(j) q~ . c(j) + q_rope . k_rope_g(j)) + mask) c(j)
+    //
+    // Head h reads group g = h / (H / G).
+    GGML_API struct ggml_tensor * ggml_mallard_sparse_attn(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q_lat,
+        struct ggml_tensor  * q_rope,
+        struct ggml_tensor  * kv,
+        struct ggml_tensor  * s,
+        struct ggml_tensor  * idx,
+        struct ggml_tensor  * mask,
+        float                 scale);
 
     // DeepSeek V4 hyper-connections (ref. https://arxiv.org/pdf/2512.24880)
     // In short these operations are replacements for the original residual connection (x = transformer(x) + x)

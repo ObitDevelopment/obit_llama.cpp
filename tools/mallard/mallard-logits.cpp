@@ -2,20 +2,28 @@
 // top-k dump and -ix are Mallard-specific). Used by tools/mallard/parity_tiny.py and the real-model GGUF parity.
 //
 //   llama-mallard-logits -m model.gguf -i tokens.i32 -o logits.f32 [-c chunk] [-p positions.i32]
-//                        [-d n_decode -od decode.f32] [-k topk.i32 -kp topk_positions.i32]
+//                        [-d n_decode -od decode.f32 [-dc n]] [-k topk.i32 -kp topk_positions.i32 [-kd]]
 //                        [-ctk type] [-ctv type] [-ix fp8emu] [-fa on|off|auto] [-t threads] [-ngl n]
 //
-// tokens.i32: raw int32 token ids. logits.f32: raw float32 [n_out, n_vocab], one row per output position in order
+// tokens.i32: raw int32 token ids (-it text.txt instead: tokenize a text file, repeated until -n tokens, default all). logits.f32: raw float32 [n_out, n_vocab], one row per output position in order
 // (every position, or the sorted positions of -p). -c 1 is token-by-token decode, -c n_tokens a one-shot prefill.
 // -d N: a second pass on a cleared cache that prefills the first n_tokens - N tokens in chunks and then decodes the last
-// N one token at a time; their logits go to -od ([N, n_vocab]): decode vs prefill at the same positions.
+// N one token at a time (-dc n: n tokens per decode step, e.g. speculative-verify widths); their logits go to -od
+// ([N, n_vocab]): decode vs prefill at the same positions. -o - skips the first pass (only the -d pass runs).
+// -dp positions.i32: in the -d pass, also decode these positions (in -dc steps) instead of prefilling them, so one
+// long sequence gives decode steps at several depths; -od then holds the logits of every decoded position in order.
 // -k: during the first pass, dump the DSA top-k key set of every full-attention layer at the positions of -kp, as int32
 // records [layer, position, k, k cell indices (unsorted)]. Only queries whose layer ran the indexer are dumped.
+// -kd: dump the top-k sets and -cap records during the -d pass (its decode steps and prefill chunks) instead of the
+// first pass (implied by -o -).
 // -ix fp8emu: indexer keys in FORMAT.md's FP8 E4M3 + fp16 scale, emulated (LLAMA_MALLARD_IX_CACHE=fp8emu).
 // -cap: during the first pass, at the positions of -cp, the per-token cache-write tensors of every full-attention layer
 // as records [int32 kind, layer, position, n] + n float32: kind 0 = k_row (latent c | rope keys, before the q4_1
 // write), 1 = the k-norm scalars s, 2 = the indexer key before its cache write (indexer_k_in), 3 = the indexer key as
-// cached (indexer_k: the fp8emu values; with -ix unset it is the same tensor as kind 2 and comes as kind 3 only).
+// cached (indexer_k: the fp8emu values; with -ix unset it is the same tensor as kind 2 and comes as kind 3 only),
+// 4 = the attention block's output (attn_output, after W_o). Whole tensors of single-token ubatches (decode, gather
+// path): 5 = o_lat [r, 1, H], 6 = q_lat [r, 1, H], 7 = kq_soft_max [k, 1, H], 8 = latent_gathered [r + G rot, k],
+// 9 = kq [k, 1, H] (the last three only on the stock-op read, LLAMA_MALLARD_FUSED_ATTN=0).
 
 #include "llama.h"
 #include "ggml-backend.h"
@@ -64,8 +72,9 @@ struct topk_dump {
 
 // -cap record kinds: the Mallard graph's per-token cache inputs (before quantisation) and the fp8emu output
 static int cap_kind(const char * name) {
-    static const char * names[] = { "k_row-", "k_norm_scale-", "indexer_k_in-", "indexer_k-" };
-    for (int k = 0; k < 4; ++k) {
+    static const char * names[] = { "k_row-", "k_norm_scale-", "indexer_k_in-", "indexer_k-", "attn_output-", "o_lat-", "q_lat-",
+                                    "kq_soft_max-", "latent_gathered-", "kq-" };
+    for (int k = 0; k < 10; ++k) {
         const size_t l = strlen(names[k]);
         if (strncmp(name, names[k], l) != 0 || !name[l]) {
             continue;
@@ -94,9 +103,13 @@ static bool topk_cb(struct ggml_tensor * t, bool ask, void * ud) {
         if (!ggml_is_contiguous(t)) {
             return true;
         }
+        if (kind >= 5 && ((kind != 8 && t->ne[1] != 1) || !d->cpos.count(d->pos0))) {
+            return true;    // whole-tensor kinds: single-token ubatches at a -cp position only
+        }
         const int32_t il = atoi(strchr(t->name, '-') + 1);
-        const int64_t nr = t->ne[2] * t->ne[3];         // one row per token of the ubatch
-        const int64_t n  = t->ne[0] * t->ne[1];
+        // one row per token of the ubatch (attn_output is [n_embd, n_tokens])
+        const int64_t nr = kind == 4 ? t->ne[1] : kind >= 5 ? 1 : t->ne[2] * t->ne[3];
+        const int64_t n  = kind == 4 ? t->ne[0] : kind >= 5 ? ggml_nelements(t) : t->ne[0] * t->ne[1];
         d->fbuf.resize(ggml_nelements(t));
         ggml_backend_tensor_get(t, d->fbuf.data(), 0, ggml_nbytes(t));
         for (int64_t r = 0; r < nr; ++r) {
@@ -166,9 +179,12 @@ static bool run(llama_context * ctx, const std::vector<llama_token> & tokens, in
 
 int main(int argc, char ** argv) {
     std::string model_path, in_path, out_path, pos_path, dec_path, topk_path, topk_pos_path, ix_mode, fa = "off";
-    std::string cap_path, cap_pos_path;
+    std::string cap_path, cap_pos_path, text_path, dpos_path;
+    int n_text = 0;
     int chunk = 0;
     int n_decode = 0;
+    int dec_chunk = 1;
+    bool topk_in_decode = false;
     int threads = 4;
     int n_gpu_layers = 0;
     ggml_type type_k = GGML_TYPE_F16;
@@ -182,11 +198,16 @@ int main(int argc, char ** argv) {
         };
         if      (a == "-m")   { model_path    = next(); }
         else if (a == "-i")   { in_path       = next(); }
+        else if (a == "-it")  { text_path     = next(); }
+        else if (a == "-n")   { n_text        = atoi(next()); }
         else if (a == "-o")   { out_path      = next(); }
         else if (a == "-p")   { pos_path      = next(); }
         else if (a == "-c")   { chunk         = atoi(next()); }
         else if (a == "-d")   { n_decode      = atoi(next()); }
         else if (a == "-od")  { dec_path      = next(); }
+        else if (a == "-dc")  { dec_chunk     = atoi(next()); }
+        else if (a == "-dp")  { dpos_path     = next(); }
+        else if (a == "-kd")  { topk_in_decode = true; }
         else if (a == "-k")   { topk_path     = next(); }
         else if (a == "-kp")  { topk_pos_path = next(); }
         else if (a == "-cap") { cap_path      = next(); }
@@ -199,11 +220,12 @@ int main(int argc, char ** argv) {
         else if (a == "-fa")  { fa            = next(); }
         else { fprintf(stderr, "unknown argument %s\n", a.c_str()); return 1; }
     }
-    if (model_path.empty() || in_path.empty() || out_path.empty() || (n_decode > 0) != !dec_path.empty() ||
+    if (model_path.empty() || in_path.empty() == text_path.empty() || out_path.empty() || (n_decode > 0) != !dec_path.empty() ||
         topk_path.empty() != topk_pos_path.empty() || cap_path.empty() != cap_pos_path.empty() ||
-        (fa != "on" && fa != "off" && fa != "auto")) {
-        fprintf(stderr, "usage: %s -m model.gguf -i tokens.i32 -o logits.f32 [-c chunk] [-p positions.i32] "
-                "[-d n -od decode.f32] [-k topk.i32 -kp positions.i32] [-cap cap.bin -cp positions.i32] [-ctk t] [-ctv t] [-ix fp8emu] [-fa on|off|auto] "
+        (fa != "on" && fa != "off" && fa != "auto") || (topk_in_decode && n_decode == 0) ||
+        (out_path == "-" && n_decode == 0)) {
+        fprintf(stderr, "usage: %s -m model.gguf (-i tokens.i32 | -it text.txt [-n n]) -o logits.f32|- [-c chunk] [-p positions.i32] "
+                "[-d n -od decode.f32 [-dc n] [-dp positions.i32]] [-k topk.i32 -kp positions.i32 [-kd]] [-cap cap.bin -cp positions.i32] [-ctk t] [-ctv t] [-ix fp8emu] [-fa on|off|auto] "
                 "[-t n] [-ngl n]\n", argv[0]);
         return 1;
     }
@@ -211,10 +233,42 @@ int main(int argc, char ** argv) {
         setenv("LLAMA_MALLARD_IX_CACHE", ix_mode.c_str(), 1);
     }
 
-    const std::vector<llama_token> tokens = read_i32(in_path);
+    // the model is needed to tokenize -it, so the token count (and n_ctx) is known only after loading it
+    llama_backend_init();
+
+    llama_model_params mparams = llama_model_default_params();
+    mparams.n_gpu_layers = n_gpu_layers;
+    llama_model * model = llama_model_load_from_file(model_path.c_str(), mparams);
+    if (!model) { fprintf(stderr, "failed to load %s\n", model_path.c_str()); return 1; }
+
+    std::vector<llama_token> tokens;
+    if (!text_path.empty()) {
+        FILE * ft = fopen(text_path.c_str(), "rb");
+        if (!ft) { fprintf(stderr, "cannot open %s\n", text_path.c_str()); return 1; }
+        std::string text;
+        char tb[65536];
+        size_t nr;
+        while ((nr = fread(tb, 1, sizeof(tb), ft)) > 0) { text.append(tb, nr); }
+        fclose(ft);
+        const llama_vocab * vocab = llama_model_get_vocab(model);
+        std::vector<llama_token> once(text.size() + 16);
+        const int nt = llama_tokenize(vocab, text.data(), (int32_t) text.size(), once.data(), (int32_t) once.size(),
+                                      true, false);
+        if (nt <= 0) { fprintf(stderr, "tokenization failed\n"); return 1; }
+        once.resize(nt);
+        const int want = n_text > 0 ? n_text : nt;
+        while ((int) tokens.size() < want) {
+            const int take = std::min(want - (int) tokens.size(), nt);
+            tokens.insert(tokens.end(), once.begin(), once.begin() + take);
+        }
+    } else {
+        tokens = read_i32(in_path);
+    }
     const int n_tokens = (int) tokens.size();
     if (n_tokens == 0) { fprintf(stderr, "no tokens\n"); return 1; }
     if (chunk <= 0 || chunk > n_tokens) { chunk = n_tokens; }
+    if (dec_chunk <= 0) { dec_chunk = 1; }
+    if (dec_chunk > chunk) { fprintf(stderr, "-dc must not exceed -c\n"); return 1; }
     if (n_decode >= n_tokens) { fprintf(stderr, "-d must be below the token count\n"); return 1; }
 
     std::set<int32_t> out_pos;
@@ -236,13 +290,6 @@ int main(int argc, char ** argv) {
         td.fc = fopen(cap_path.c_str(), "wb");
         if (!td.fc) { fprintf(stderr, "cannot open %s\n", cap_path.c_str()); return 1; }
     }
-
-    llama_backend_init();
-
-    llama_model_params mparams = llama_model_default_params();
-    mparams.n_gpu_layers = n_gpu_layers;
-    llama_model * model = llama_model_load_from_file(model_path.c_str(), mparams);
-    if (!model) { fprintf(stderr, "failed to load %s\n", model_path.c_str()); return 1; }
 
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx           = n_tokens;
@@ -266,36 +313,54 @@ int main(int argc, char ** argv) {
 
     const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
 
-    FILE * fo = fopen(out_path.c_str(), "wb");
-    if (!fo) { fprintf(stderr, "cannot open %s\n", out_path.c_str()); return 1; }
-    const bool ok = run(ctx, tokens, 0, n_tokens, chunk, out_pos, out_pos.empty(), n_vocab, fo,
-                        td.f || td.fc ? &td : nullptr);
-    fclose(fo);
-    if (td.f) {
-        fclose(td.f);
-        fprintf(stderr, "wrote %lld top-k records to %s\n", (long long) td.n_rec, topk_path.c_str());
-        td.f = nullptr;
+    const bool first_pass = out_path != "-";
+    const bool dump_in_decode = topk_in_decode || !first_pass;
+    topk_dump * td1 = !dump_in_decode && (td.f || td.fc) ? &td : nullptr;
+    if (first_pass) {
+        FILE * fo = fopen(out_path.c_str(), "wb");
+        if (!fo) { fprintf(stderr, "cannot open %s\n", out_path.c_str()); return 1; }
+        const bool ok = run(ctx, tokens, 0, n_tokens, chunk, out_pos, out_pos.empty(), n_vocab, fo, td1);
+        fclose(fo);
+        if (!ok) { return 1; }
+        fprintf(stderr, "wrote %d x %d logits to %s\n", out_pos.empty() ? n_tokens : (int) out_pos.size(), n_vocab,
+                out_path.c_str());
     }
-    if (td.fc) {
-        fclose(td.fc);
-        fprintf(stderr, "wrote %lld capture records to %s\n", (long long) td.n_cap, cap_path.c_str());
-        td.fc = nullptr;
-    }
-    if (!ok) { return 1; }
-    fprintf(stderr, "wrote %d x %d logits to %s\n", out_pos.empty() ? n_tokens : (int) out_pos.size(), n_vocab,
-            out_path.c_str());
 
     if (n_decode > 0) {
         llama_memory_clear(llama_get_memory(ctx), true);
         const int split = n_tokens - n_decode;
         FILE * fd = fopen(dec_path.c_str(), "wb");
         if (!fd) { fprintf(stderr, "cannot open %s\n", dec_path.c_str()); return 1; }
-        const std::set<int32_t> none;
-        const bool ok2 = run(ctx, tokens, 0, split, chunk, none, false, n_vocab, nullptr, nullptr) &&
-                         run(ctx, tokens, split, n_tokens, 1, none, true, n_vocab, fd, nullptr);
+        std::set<int32_t> dpos;
+        if (!dpos_path.empty()) {
+            for (int32_t p : read_i32(dpos_path)) {
+                if (p < 0 || p >= n_tokens) { fprintf(stderr, "position %d out of range\n", p); return 1; }
+                dpos.insert(p);
+            }
+        }
+        for (int p = split; p < n_tokens; ++p) { dpos.insert(p); }
+        topk_dump * td2 = dump_in_decode && (td.f || td.fc) ? &td : nullptr;
+        bool ok2 = true;
+        for (int b = 0; ok2 && b < n_tokens; ) {
+            // a run of prefill positions (up to -c) or of decode positions (up to -dc)
+            const bool dec = dpos.count(b) > 0;
+            int e = b;
+            while (e < n_tokens && e - b < (dec ? dec_chunk : chunk) && (dpos.count(e) > 0) == dec) { ++e; }
+            const std::set<int32_t> none;
+            ok2 = run(ctx, tokens, b, e, e - b, none, dec, n_vocab, dec ? fd : nullptr, td2);
+            b = e;
+        }
         fclose(fd);
         if (!ok2) { return 1; }
-        fprintf(stderr, "wrote %d x %d decode logits to %s\n", n_decode, n_vocab, dec_path.c_str());
+        fprintf(stderr, "wrote decode logits to %s\n", dec_path.c_str());
+    }
+    if (td.f) {
+        fclose(td.f);
+        fprintf(stderr, "wrote %lld top-k records to %s\n", (long long) td.n_rec, topk_path.c_str());
+    }
+    if (td.fc) {
+        fclose(td.fc);
+        fprintf(stderr, "wrote %lld capture records to %s\n", (long long) td.n_cap, cap_path.c_str());
     }
 
     llama_free(ctx);

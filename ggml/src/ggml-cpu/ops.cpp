@@ -12079,6 +12079,253 @@ void ggml_compute_forward_fwht(const ggml_compute_params * params, ggml_tensor *
     }
 }
 
+// ggml_compute_forward_mallard_indexer_topk
+
+// order-preserving u32 of an fp32 score, -0.0 canonicalised to +0.0 first (as the CUDA kernel)
+static inline uint32_t mallard_order_key(float x) {
+    uint32_t b = 0;
+    if (x != 0.0f) {
+        memcpy(&b, &x, sizeof(b));
+    }
+    return (b >> 31) ? ~b : (b | 0x80000000u);
+}
+
+void ggml_compute_forward_mallard_indexer_topk(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+
+    const ggml_tensor * q = dst->src[0];
+    const ggml_tensor * k = dst->src[1];
+    const ggml_tensor * m = dst->src[2];
+
+    GGML_ASSERT(dst->type == GGML_TYPE_I32);
+    GGML_ASSERT(q->type == GGML_TYPE_F32);
+    GGML_ASSERT(m->type == GGML_TYPE_F32 || m->type == GGML_TYPE_F16);
+
+    const int64_t D     = q->ne[0];
+    const int64_t H     = q->ne[1];
+    const int64_t NR    = q->ne[2];
+    const int64_t NS    = q->ne[3];
+    const int64_t n_kv  = k->ne[2];
+    const int64_t top_k = dst->ne[0];
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    ggml_to_float_t const k_to_float = ggml_get_type_traits(k->type)->to_float;
+    GGML_ASSERT(k->type == GGML_TYPE_F32 || k_to_float);
+
+    // wdata: scores [NS][NR][n_kv], then per thread: a dequantised key [D], order keys [n_kv], cell ids [n_kv]
+    float    * scores = (float *) params->wdata;
+    float    * wk     = scores + NS*NR*n_kv + ith*(D + 2*n_kv + 2*CACHE_LINE_SIZE_F32);
+    uint32_t * keys   = (uint32_t *) (wk + D + CACHE_LINE_SIZE_F32);
+    int32_t  * ids    = (int32_t *) (keys + n_kv);
+
+    // ---- scores: keys split over the threads. Per (row, head, key) an fp32 fma chain over the lanes in order, then
+    // the ReLU'd heads summed in head order, then the mask (the CUDA kernel does the same operations in the same order)
+    const int64_t dr = (n_kv + nth - 1)/nth;
+    const int64_t j0 = dr*ith;
+    const int64_t j1 = MIN(j0 + dr, n_kv);
+
+    for (int64_t s = 0; s < NS; ++s) {
+        for (int64_t j = j0; j < j1; ++j) {
+            const char * krow = (const char *) k->data + j*k->nb[2] + s*k->nb[3];
+            const float * kf;
+            if (k->type == GGML_TYPE_F32) {
+                kf = (const float *) krow;
+            } else {
+                k_to_float(krow, wk, D);
+                kf = wk;
+            }
+            for (int64_t t = 0; t < NR; ++t) {
+                float I = 0.0f;
+                for (int64_t h = 0; h < H; ++h) {
+                    const float * qr = (const float *) ((const char *) q->data + h*q->nb[1] + t*q->nb[2] + s*q->nb[3]);
+                    float acc = 0.0f;
+                    for (int64_t i = 0; i < D; ++i) {
+                        acc = fmaf(qr[i], kf[i], acc);
+                    }
+                    I = I + (acc > 0.0f ? acc : 0.0f);
+                }
+                const char * mrow = (const char *) m->data + t*m->nb[1] + s*m->nb[3];
+                const float  mv   = m->type == GGML_TYPE_F16 ? GGML_CPU_FP16_TO_FP32(((const ggml_fp16_t *) mrow)[j])
+                                                             : ((const float *) mrow)[j];
+                scores[(s*NR + t)*n_kv + j] = I + mv;
+            }
+        }
+    }
+
+    ggml_barrier(params->threadpool);
+
+    // ---- select: rows split over the threads; top_k by (score desc, cell asc), written in cell order
+    for (int64_t row = ith; row < NS*NR; row += nth) {
+        const int64_t s = row / NR;
+        const int64_t t = row - s*NR;
+        const float * sc = scores + row*n_kv;
+        for (int64_t j = 0; j < n_kv; ++j) {
+            keys[j] = mallard_order_key(sc[j]);
+            ids[j]  = (int32_t) j;
+        }
+        if (top_k < n_kv) {
+            std::nth_element(ids, ids + top_k, ids + n_kv, [keys](int32_t a, int32_t b) {
+                return keys[a] > keys[b] || (keys[a] == keys[b] && a < b);
+            });
+        }
+        std::sort(ids, ids + top_k);
+        int32_t * out = (int32_t *) ((char *) dst->data + t*dst->nb[1] + s*dst->nb[3]);
+        memcpy(out, ids, top_k*sizeof(int32_t));
+    }
+}
+
+// ggml_compute_forward_mallard_sparse_attn
+
+void ggml_compute_forward_mallard_sparse_attn(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+
+    const ggml_tensor * q_lat  = dst->src[0];
+    const ggml_tensor * q_rope = dst->src[1];
+    const ggml_tensor * kv     = dst->src[2];
+    const ggml_tensor * s      = dst->src[3];
+    const ggml_tensor * idx    = dst->src[4];
+    const ggml_tensor * m      = dst->src[5];
+
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+
+    const int64_t r    = q_lat->ne[0];
+    const int64_t NR   = q_lat->ne[1];
+    const int64_t H    = q_lat->ne[2];
+    const int64_t rot  = q_rope->ne[0];
+    const int64_t G    = s->ne[0];
+    const int64_t K    = idx->ne[0];
+    const int64_t nrow = kv->ne[0];
+    const int64_t hpg  = H / G;
+
+    float scale;
+    memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    ggml_to_float_t const kv_to_float = ggml_get_type_traits(kv->type)->to_float;
+    GGML_ASSERT(kv->type == GGML_TYPE_F32 || kv_to_float);
+    const int64_t blck = ggml_blck_size(kv->type);
+    GGML_ASSERT(r % 32 == 0 && r % blck == 0);
+
+    // wdata: logits / probabilities [NR][H][K], then per thread one dequantised row [r + G*rot]
+    float * P  = (float *) params->wdata;
+    float * wr = P + NR*H*K + ith*(nrow + CACHE_LINE_SIZE_F32);
+
+    auto cell_of = [&](int64_t t, int64_t j) {
+        return (int64_t) ((const int32_t *) ((const char *) idx->data + t*idx->nb[1]))[j];
+    };
+
+    // ---- A: logits, keys split over the threads
+    {
+        const int64_t dr = (K + nth - 1)/nth;
+        const int64_t j0 = dr*ith;
+        const int64_t j1 = MIN(j0 + dr, K);
+        for (int64_t t = 0; t < NR; ++t) {
+            const char * mrow = (const char *) m->data + t*m->nb[1];
+            for (int64_t j = j0; j < j1; ++j) {
+                const int64_t cell = cell_of(t, j);
+                const char * krow = (const char *) kv->data + cell*kv->nb[1];
+                const float * row;
+                if (kv->type == GGML_TYPE_F32) {
+                    row = (const float *) krow;
+                } else {
+                    kv_to_float(krow, wr, nrow);
+                    row = wr;
+                }
+                const float * sg = (const float *) ((const char *) s->data + cell*s->nb[1]);
+                const float   mv = m->type == GGML_TYPE_F16 ? GGML_CPU_FP16_TO_FP32(((const ggml_fp16_t *) mrow)[cell])
+                                                            : ((const float *) mrow)[cell];
+                for (int64_t h = 0; h < H; ++h) {
+                    const int64_t g = h / hpg;
+                    const float * ql = (const float *) ((const char *) q_lat->data  + t*q_lat->nb[1]  + h*q_lat->nb[2]);
+                    const float * qr = (const float *) ((const char *) q_rope->data + t*q_rope->nb[1] + h*q_rope->nb[2]);
+                    float nope = 0.0f, rope = 0.0f;
+                    ggml_vec_dot_f32((int) r,   &nope, 0, ql, 0, row,             0, 1);
+                    ggml_vec_dot_f32((int) rot, &rope, 0, qr, 0, row + r + g*rot, 0, 1);
+                    P[(t*H + h)*K + j] = (sg[g]*nope + rope)*scale + mv;
+                }
+            }
+        }
+    }
+
+    ggml_barrier(params->threadpool);
+
+    // ---- B: softmax per (row, head)
+    for (int64_t th = ith; th < NR*H; th += nth) {
+        float * p = P + th*K;
+        float mx = -INFINITY;
+        for (int64_t j = 0; j < K; ++j) {
+            mx = MAX(mx, p[j]);
+        }
+        if (mx == -INFINITY) {
+            for (int64_t j = 0; j < K; ++j) {
+                p[j] = 0.0f;
+            }
+            continue;
+        }
+        double sum = 0.0;
+        for (int64_t j = 0; j < K; ++j) {
+            p[j] = expf(p[j] - mx);
+            sum += p[j];
+        }
+        const float inv = (float) (1.0/sum);
+        for (int64_t j = 0; j < K; ++j) {
+            p[j] *= inv;
+        }
+    }
+
+    ggml_barrier(params->threadpool);
+
+    // ---- C: o~ = sum_j p_j c_j, the latent split over the threads in 32-lane blocks
+    {
+        const int64_t nb  = r/32;
+        const int64_t db  = (nb + nth - 1)/nth;
+        const int64_t b0  = db*ith;
+        const int64_t b1  = MIN(b0 + db, nb);
+        if (b0 >= b1) {
+            return;
+        }
+        const int64_t i0 = b0*32;
+        const int64_t ni = (b1 - b0)*32;
+        for (int64_t t = 0; t < NR; ++t) {
+            for (int64_t h = 0; h < H; ++h) {
+                float * o = (float *) ((char *) dst->data + t*dst->nb[1] + h*dst->nb[2]) + i0;
+                memset(o, 0, ni*sizeof(float));
+            }
+            for (int64_t j = 0; j < K; ++j) {
+                bool any = false;
+                for (int64_t h = 0; h < H && !any; ++h) {
+                    any = P[(t*H + h)*K + j] != 0.0f;
+                }
+                if (!any) {
+                    continue;
+                }
+                const int64_t cell = cell_of(t, j);
+                const char * krow = (const char *) kv->data + cell*kv->nb[1];
+                const float * c;
+                if (kv->type == GGML_TYPE_F32) {
+                    c = (const float *) krow + i0;
+                } else {
+                    kv_to_float(krow + (i0/blck)*ggml_type_size(kv->type), wr, ni);
+                    c = wr;
+                }
+                for (int64_t h = 0; h < H; ++h) {
+                    const float p = P[(t*H + h)*K + j];
+                    if (p != 0.0f) {
+                        float * o = (float *) ((char *) dst->data + t*dst->nb[1] + h*dst->nb[2]) + i0;
+                        ggml_vec_mad_f32((int) ni, o, c, p);
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ggml_compute_forward_lightning_indexer
 
 void ggml_compute_forward_lightning_indexer(

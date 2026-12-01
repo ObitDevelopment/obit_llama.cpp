@@ -1084,6 +1084,8 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV4_HC_COMB",
     "DSV4_HC_PRE",
     "DSV4_HC_POST",
+    "MALLARD_INDEXER_TOPK",
+    "MALLARD_SPARSE_ATTN",
 
     "UNARY",
 
@@ -1101,7 +1103,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GLU",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1199,6 +1201,8 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dsv4_hc_comb(mixes, scale, base)",
     "dsv4_hc_pre(x, weights)",
     "dsv4_hc_post(x, residual, post, comb)",
+    "mallard_indexer_topk(q, k, mask)",
+    "mallard_sparse_attn(q_lat, q_rope, kv, s, idx, mask)",
 
     "unary(x)",
 
@@ -1216,7 +1220,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "glu(x)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6399,6 +6403,85 @@ struct ggml_tensor * ggml_lightning_indexer(
     result->src[1] = k;
     result->src[2] = weights;
     result->src[3] = mask;
+
+    return result;
+}
+
+// ggml_mallard_indexer_topk
+
+struct ggml_tensor * ggml_mallard_indexer_topk(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * mask,
+        int                   top_k) {
+    GGML_ASSERT(q->type == GGML_TYPE_F32);
+    GGML_ASSERT(k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_Q8_0);
+    GGML_ASSERT(mask->type == GGML_TYPE_F32 || mask->type == GGML_TYPE_F16);
+    GGML_ASSERT(q->ne[0] == k->ne[0]);
+    GGML_ASSERT(k->ne[1] == 1);
+    GGML_ASSERT(mask->ne[0] == k->ne[2]);
+    GGML_ASSERT(mask->ne[1] == q->ne[2]);
+    GGML_ASSERT(mask->ne[2] == 1);
+    GGML_ASSERT(q->ne[3] == k->ne[3] && mask->ne[3] == q->ne[3]);
+    GGML_ASSERT(q->nb[0] == sizeof(float) && k->nb[0] == ggml_type_size(k->type) && mask->nb[0] == ggml_type_size(mask->type));
+    GGML_ASSERT(top_k > 0 && top_k <= k->ne[2]);
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, top_k, q->ne[2], 1, q->ne[3]);
+
+    result->op     = GGML_OP_MALLARD_INDEXER_TOPK;
+    result->src[0] = q;
+    result->src[1] = k;
+    result->src[2] = mask;
+
+    return result;
+}
+
+// ggml_mallard_sparse_attn
+
+struct ggml_tensor * ggml_mallard_sparse_attn(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q_lat,
+        struct ggml_tensor  * q_rope,
+        struct ggml_tensor  * kv,
+        struct ggml_tensor  * s,
+        struct ggml_tensor  * idx,
+        struct ggml_tensor  * mask,
+        float                 scale) {
+    const int64_t r      = q_lat->ne[0];
+    const int64_t n_rows = q_lat->ne[1];
+    const int64_t H      = q_lat->ne[2];
+    const int64_t rot    = q_rope->ne[0];
+    const int64_t G      = s->ne[0];
+
+    GGML_ASSERT(q_lat->type == GGML_TYPE_F32 && q_rope->type == GGML_TYPE_F32);
+    GGML_ASSERT(kv->type == GGML_TYPE_Q4_1 || kv->type == GGML_TYPE_F32);
+    GGML_ASSERT(s->type == GGML_TYPE_F32);
+    GGML_ASSERT(idx->type == GGML_TYPE_I32);
+    GGML_ASSERT(mask->type == GGML_TYPE_F32 || mask->type == GGML_TYPE_F16);
+    GGML_ASSERT(q_lat->ne[3] == 1 && q_rope->ne[3] == 1);
+    GGML_ASSERT(q_rope->ne[1] == n_rows && q_rope->ne[2] == H);
+    GGML_ASSERT(G > 0 && H % G == 0);
+    GGML_ASSERT(kv->ne[0] == r + G*rot);
+    GGML_ASSERT(kv->ne[2] == 1 && kv->ne[3] == 1 && s->ne[2] == 1 && s->ne[3] == 1);
+    GGML_ASSERT(s->ne[1] == kv->ne[1]);
+    GGML_ASSERT(idx->ne[1] == n_rows && idx->ne[2] == 1 && idx->ne[3] == 1);
+    GGML_ASSERT(mask->ne[0] == kv->ne[1] && mask->ne[1] == n_rows);
+    GGML_ASSERT(q_lat->nb[0] == sizeof(float) && q_rope->nb[0] == sizeof(float) && s->nb[0] == sizeof(float));
+    GGML_ASSERT(idx->nb[0] == sizeof(int32_t) && kv->nb[0] == ggml_type_size(kv->type));
+    GGML_ASSERT(mask->nb[0] == ggml_type_size(mask->type));
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, r, n_rows, H, 1);
+
+    ggml_set_op_params_f32(result, 0, scale);
+
+    result->op     = GGML_OP_MALLARD_SPARSE_ATTN;
+    result->src[0] = q_lat;
+    result->src[1] = q_rope;
+    result->src[2] = kv;
+    result->src[3] = s;
+    result->src[4] = idx;
+    result->src[5] = mask;
 
     return result;
 }

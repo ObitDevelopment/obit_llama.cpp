@@ -1494,6 +1494,59 @@ struct ggml_backend_cuda_context {
 
     ggml_cuda_stream_context concurrent_stream_context;
 
+    // q8_1 copies of mul_mat_vec_q activations, reused by later matrix-vector products that read the same data within
+    // one graph evaluation (see mmvq.cu); a node writing over an entry's data drops it
+    struct q8_1_cache_entry {
+        const char * data   = nullptr;
+        size_t       nbytes = 0;
+        int64_t      ne[4]  = {};
+        size_t       nb[4]  = {};
+        int64_t      ne10_padded = 0;
+    };
+    static constexpr int    Q8_1_CACHE_N     = 4;
+    static constexpr size_t Q8_1_CACHE_BYTES = 64*1024; // per entry
+    q8_1_cache_entry q8_1_cache[Q8_1_CACHE_N];
+    char * q8_1_cache_buf  = nullptr; // Q8_1_CACHE_N * Q8_1_CACHE_BYTES of device memory, freed with the context
+    int    q8_1_cache_next = 0;
+    bool   q8_1_cache_on   = false;   // set for each graph evaluation
+
+    // RoPE (cos, sin) tables: the first NeoX rope of a graph evaluation writes the rotation of each (token, pair) and
+    // later ropes with the same positions and parameters read it instead of recomputing the double-precision angles
+    // (see rope.cu); same values, so the same bits. A node writing over the positions drops the entry.
+    struct rope_cs_entry {
+        const int32_t * pos = nullptr;
+        int   n_tok = 0, n_pairs = 0;
+        float theta_scale = 0.0f, freq_scale = 0.0f, ext_factor = 0.0f, attn_factor = 0.0f, corr0 = 0.0f, corr1 = 0.0f;
+        const float * freq_factors = nullptr;
+        bool  forward = true;
+    };
+    static constexpr int ROPE_CS_N     = 2;
+    static constexpr int ROPE_CS_PAIRS = 4096; // (token, pair) slots per entry
+    rope_cs_entry rope_cs[ROPE_CS_N];
+    float2 * rope_cs_buf  = nullptr; // ROPE_CS_N * ROPE_CS_PAIRS, freed with the context
+    int      rope_cs_next = 0;
+    bool     rope_cs_on   = false;   // set for each graph evaluation
+
+    // The graph nodes being computed: the current node (or fused group) and the few after it. Both caches above take
+    // only an operand one of these nodes reads, for an output one of them writes. Anything else (a pool temporary, or a
+    // tensor a fallback builds on the stack, such as mul_mat_id's per-expert products) is never cached: no graph node
+    // writes that memory, so nothing would drop a stale entry.
+    static constexpr int CACHE_NODE_WINDOW = 32;
+    ggml_tensor * const * cache_nodes   = nullptr;
+    int                   cache_n_nodes = 0;
+
+    bool cache_graph_operands(const ggml_tensor * src, const ggml_tensor * dst) const {
+        bool src_ok = false, dst_ok = false;
+        for (int j = 0; j < cache_n_nodes && !(src_ok && dst_ok); ++j) {
+            const ggml_tensor * n = cache_nodes[j];
+            dst_ok = dst_ok || n == dst;
+            for (int k = 0; k < GGML_MAX_SRC && !src_ok; ++k) {
+                src_ok = n->src[k] == src;
+            }
+        }
+        return src_ok && dst_ok;
+    }
+
     ~ggml_backend_cuda_context();
 
     cudaStream_t stream(int device, int stream) {

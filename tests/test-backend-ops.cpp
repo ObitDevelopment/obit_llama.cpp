@@ -33,6 +33,7 @@
 #include <ctime>
 #include <future>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -3153,6 +3154,37 @@ struct test_cpy : public test_case {
 // GGML_OP_CONT
 // permute = {0, 0, 0, 0} means no permutation: the source is transposed (or
 // view-sliced). A non-identity permute applies ggml_permute before ggml_cont.
+// GGML_OP_CPY: f32 -> bf16 -> f32 round trip (an activation rounded to bf16 and kept in f32; CUDA fuses the pair)
+struct test_cpy_bf16_round_trip : public test_case {
+    const std::array<int64_t, 4> ne;
+
+    std::string vars() override {
+        return VARS_TO_STR1(ne);
+    }
+
+    double max_nmse_err() override {
+        return 0.0;
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    test_cpy_bf16_round_trip(std::array<int64_t, 4> ne = {256, 4, 1, 1}) : ne(ne) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * src = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_set_param(src);
+        ggml_set_name(src, "src");
+
+        ggml_tensor * bf = ggml_cast(ctx, src, GGML_TYPE_BF16);
+        ggml_set_name(bf, "bf16");
+
+        ggml_tensor * out = ggml_cast(ctx, bf, GGML_TYPE_F32);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 struct test_cont : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;
@@ -8010,6 +8042,384 @@ struct test_lightning_indexer : public test_case {
     }
 };
 
+// GGML_OP_MALLARD_INDEXER_TOPK
+struct test_mallard_indexer_topk : public test_case {
+    const int64_t   d;      // indexer head size
+    const int64_t   nh;     // indexer heads
+    const int64_t   kv;     // cells
+    const int64_t   nr;     // query rows
+    const int       top_k;
+    const ggml_type type_K;
+    const ggml_type type_M;
+
+    std::string vars() override {
+        return VARS_TO_STR7(d, nh, kv, nr, top_k, type_K, type_M);
+    }
+
+    // the CPU and CUDA ops do the same fp32 operations in the same order: the selected cells must be identical.
+    // Prompt-sized batches (nr > 8) may score on tensor cores (same products, another summation order): there a cell
+    // whose score sits within rounding of a row's k-th value may swap with its neighbour, so the measure is the
+    // fraction of selected cells not in the reference set.
+    bool prefill() const {
+        return nr > 8;
+    }
+
+    double max_err() override {
+        return prefill() ? 1e-3 : 0.0;
+    }
+
+    double max_err(ggml_backend_t backend) override {
+        GGML_UNUSED(backend);
+        return max_err();
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        if (!prefill()) {
+            double diff = 0.0;
+            for (size_t i = 0; i < n; ++i) {
+                diff += a[i] != b[i] ? 1.0 : 0.0;
+            }
+            return diff;
+        }
+        const size_t kk = n / nr;
+        size_t miss = 0;
+        for (size_t r = 0; r < (size_t) nr; ++r) {
+            std::vector<float> ra(a + r*kk, a + (r + 1)*kk), rb(b + r*kk, b + (r + 1)*kk);
+            std::sort(ra.begin(), ra.end());
+            std::sort(rb.begin(), rb.end());
+            std::vector<float> common;
+            std::set_intersection(ra.begin(), ra.end(), rb.begin(), rb.end(), std::back_inserter(common));
+            miss += kk - common.size();
+        }
+        return (double) miss / (double) n;
+    }
+
+    test_mallard_indexer_topk(int64_t d = 128, int64_t nh = 4, int64_t kv = 8192, int64_t nr = 1, int top_k = 4096,
+            ggml_type type_K = GGML_TYPE_Q8_0, ggml_type type_M = GGML_TYPE_F32)
+        : d(d), nh(nh), kv(kv), nr(nr), top_k(top_k), type_K(type_K), type_M(type_M) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, nh, nr, 1);
+        ggml_set_name(q, "q");
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, type_K, d, 1, kv, 1);
+        ggml_set_name(k, "k");
+        ggml_tensor * m = ggml_new_tensor_4d(ctx, type_M, kv, nr, 1, 1);
+        ggml_set_name(m, "m");
+
+        ggml_tensor * out = ggml_mallard_indexer_topk(ctx, q, k, m, top_k);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 gen(1234);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "m") == 0) {
+                // causal rows over the last nr cells; the last row also masks a block, so that it has fewer than
+                // top_k unmasked cells when top_k is close to kv (the -inf tail is selected lowest cell first)
+                std::vector<float> mf(kv*nr, 0.0f);
+                for (int64_t r = 0; r < nr; ++r) {
+                    for (int64_t j = kv - nr + r + 1; j < kv; ++j) {
+                        mf[r*kv + j] = -INFINITY;
+                    }
+                }
+                if (nr > 1) {
+                    for (int64_t j = kv/3; j < kv/3 + kv/16; ++j) {
+                        mf[(nr - 1)*kv + j] = -INFINITY;
+                    }
+                }
+                if (t->type == GGML_TYPE_F32) {
+                    ggml_backend_tensor_set(t, mf.data(), 0, mf.size()*sizeof(float));
+                } else {
+                    std::vector<ggml_fp16_t> mh(mf.size());
+                    ggml_fp32_to_fp16_row(mf.data(), mh.data(), mf.size());
+                    ggml_backend_tensor_set(t, mh.data(), 0, mh.size()*sizeof(ggml_fp16_t));
+                }
+            } else if (strcmp(t->name, "q") == 0) {
+                // bf16-valued queries, as the graph's; some heads negated so that many scores are exact ReLU zeros
+                std::uniform_real_distribution<float> dis(-1.0f, 1.0f);
+                std::vector<float> qf(ggml_nelements(t));
+                for (size_t i = 0; i < qf.size(); ++i) {
+                    qf[i] = ggml_bf16_to_fp32(ggml_fp32_to_bf16(dis(gen)));
+                }
+                ggml_backend_tensor_set(t, qf.data(), 0, qf.size()*sizeof(float));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+// GGML_OP_MALLARD_SPARSE_ATTN
+// NEOX rope with its output rounded to bf16 and back (ggml_cast twice), as Mallard's key and indexer paths
+// build it. The CUDA backend rounds inside the rope kernel.
+struct test_rope_bf16_round : public test_case {
+    const std::array<int64_t, 4> ne;
+    const int n_dims;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "ROPE_BF16_ROUND";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR2(ne, n_dims);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    test_rope_bf16_round(std::array<int64_t, 4> ne = {128, 4, 3, 1}, int n_dims = 64) : ne(ne), n_dims(n_dims) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_set_name(x, "x");
+        ggml_tensor * pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, ne[2]);
+        ggml_set_name(pos, "pos");
+        ggml_tensor * y = ggml_rope_ext(ctx, x, pos, nullptr, n_dims, GGML_ROPE_TYPE_NEOX, 262144, 1e7f, 1.0f,
+                0.0f, 1.0f, 32.0f, 1.0f);
+        y = ggml_cast(ctx, ggml_cast(ctx, y, GGML_TYPE_BF16), GGML_TYPE_F32);
+        ggml_set_name(y, "out");
+        return y;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32) {
+                std::vector<int> data(ne[2]);
+                for (int i = 0; i < ne[2]; i++) {
+                    data[i] = 1000 + 37*i;
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, ne[2] * sizeof(int));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+// several NeoX ropes over the same positions and parameters in one graph (the CUDA backend computes the rotation angles
+// once and later ropes read them), one of them as rms_norm -> mul -> rope (fused on CUDA); norm_first puts that one first
+struct test_rope_shared : public test_case {
+    const int64_t hd, T;
+    const int n_dims;
+    const bool norm_first;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "ROPE_SHARED";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR4(hd, T, n_dims, norm_first);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    test_rope_shared(int64_t hd = 128, int64_t T = 3, int n_dims = 64, bool norm_first = false)
+        : hd(hd), T(T), n_dims(n_dims), norm_first(norm_first) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, T);
+        ggml_set_name(pos, "pos");
+        auto rope = [&](ggml_tensor * x) {
+            return ggml_rope_ext(ctx, x, pos, nullptr, n_dims, GGML_ROPE_TYPE_NEOX, 262144, 1e7f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+        };
+        auto normed = [&]() {
+            ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hd, 3, T);
+            ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hd);
+            return rope(ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w));
+        };
+        ggml_tensor * y0 = norm_first ? normed() : nullptr;
+        ggml_tensor * y1 = rope(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hd, 4, T));
+        ggml_tensor * y2 = rope(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hd, 2, T));
+        if (!norm_first) {
+            y0 = normed();
+        }
+        ggml_tensor * out = ggml_concat(ctx, ggml_concat(ctx, y1, y2, 1), y0, 1);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32) {
+                std::vector<int> data(T);
+                for (int i = 0; i < T; i++) {
+                    data[i] = 30000 + 4099*i;
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, T * sizeof(int));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+// Mallard's key-norm scale chain as built by the model: s = exp(-0.5 log(mean(bf16(k)^2) + eps)) per group, then
+// (k^R s) w on a strided view of the key projection. The CUDA backend runs it as one kernel.
+struct test_mallard_knorm : public test_case {
+    const int64_t hd, G, T, rot;
+    const bool bf16;
+    ggml_tensor * s_out = nullptr;
+    ggml_tensor * y_out = nullptr;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MALLARD_KNORM";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR5(hd, G, T, rot, bf16);
+    }
+
+    double max_nmse_err() override {
+        return 1e-9;
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { s_out, y_out }; }
+
+    test_mallard_knorm(int64_t hd = 256, int64_t G = 4, int64_t T = 1, int64_t rot = 64, bool bf16 = true)
+        : hd(hd), G(G), T(T), rot(rot), bf16(bf16) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t r = 512;
+        ggml_tensor * kd = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hd*G, T);
+        ggml_set_name(kd, "kd");
+        ggml_tensor * kva = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, r + G*rot, T);
+        ggml_set_name(kva, "kva");
+        ggml_tensor * kn = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hd);
+        ggml_set_name(kn, "k_norm");
+
+        ggml_tensor * k = kd;
+        if (bf16) {
+            k = ggml_cast(ctx, ggml_cast(ctx, k, GGML_TYPE_BF16), GGML_TYPE_F32);
+        }
+        k = ggml_reshape_3d(ctx, k, hd, G, T);
+        ggml_tensor * s = ggml_mean(ctx, ggml_sqr(ctx, k));
+        s = ggml_exp(ctx, ggml_scale(ctx, ggml_log(ctx, ggml_scale_bias(ctx, s, 1.0f, 1e-6f)), -0.5f));
+        ggml_set_name(s, "s");
+        s_out = s;
+
+        ggml_tensor * x = ggml_view_3d(ctx, kva, rot, G, T, ggml_row_size(kva->type, rot), kva->nb[1], ggml_row_size(kva->type, r));
+        ggml_tensor * w = ggml_view_1d(ctx, kn, rot, 0);
+        ggml_tensor * y = ggml_mul(ctx, ggml_mul(ctx, x, s), w);
+        ggml_set_name(y, "y");
+        y_out = y;
+        return y;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -2.0f, 2.0f);
+        }
+    }
+};
+
+struct test_mallard_sparse_attn : public test_case {
+    const int64_t r;    // latent rank
+    const int64_t H;    // query heads
+    const int64_t G;    // kv groups
+    const int64_t rot;  // rope dims
+    const int64_t kv;   // cells
+    const int64_t K;    // selected cells per row
+    const int64_t nr;   // query rows
+
+    std::string vars() override {
+        return VARS_TO_STR7(r, H, G, rot, kv, K, nr);
+    }
+
+    // the CUDA read forms its products on f16 tensor cores from hi/lo f16 pairs (NMSE ~1e-10 here; ~1e-7 with
+    // GGML_CUDA_MALLARD_ATTN_F16=1, plain f16 operands)
+    double max_nmse_err() override {
+        return 5e-7;
+    }
+
+    // more than 8 rows: the CUDA prefill kernels (f16 latent, query and P; fp32 accumulation and softmax), held to
+    // max |d| / max |ref| <= 2e-3 over the output
+    bool prefill() const {
+        return nr > 8;
+    }
+
+    double max_err() override {
+        return prefill() ? 2e-3 : max_nmse_err();
+    }
+
+    double max_err(ggml_backend_t backend) override {
+        GGML_UNUSED(backend);
+        return max_err();
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        if (!prefill()) {
+            return nmse(a, b, n);
+        }
+        double md = 0.0, mr = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            md = std::max(md, (double) std::fabs(a[i] - b[i]));
+            mr = std::max(mr, (double) std::fabs(b[i]));
+        }
+        return mr > 0.0 ? md / mr : md;
+    }
+
+    test_mallard_sparse_attn(int64_t r = 1024, int64_t H = 16, int64_t G = 4, int64_t rot = 64, int64_t kv = 6000,
+            int64_t K = 4096, int64_t nr = 1)
+        : r(r), H(H), G(G), rot(rot), kv(kv), K(K), nr(nr) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q_lat = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, r, nr, H, 1);
+        ggml_set_name(q_lat, "q_lat");
+        ggml_tensor * q_full = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2*rot, H, nr);
+        ggml_set_name(q_full, "q_full");
+        ggml_tensor * q_rope = ggml_view_3d(ctx, q_full, rot, nr, H, q_full->nb[2], q_full->nb[1], 0);
+        ggml_tensor * kvc = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_1, r + G*rot, kv);
+        ggml_set_name(kvc, "kv");
+        ggml_tensor * s = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, G, kv);
+        ggml_set_name(s, "s");
+        ggml_tensor * idx = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, K, nr);
+        ggml_set_name(idx, "idx");
+        ggml_tensor * m = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kv, nr);
+        ggml_set_name(m, "m");
+
+        ggml_tensor * out = ggml_mallard_sparse_attn(ctx, q_lat, q_rope, kvc, s, idx, m, 1.0f/sqrtf(256.0f));
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 gen(4321);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "idx") == 0) {
+                // K distinct cells per row, ascending
+                std::vector<int32_t> all(kv), sel(K*nr);
+                for (int64_t i = 0; i < kv; ++i) {
+                    all[i] = (int32_t) i;
+                }
+                for (int64_t row = 0; row < nr; ++row) {
+                    std::shuffle(all.begin(), all.end(), gen);
+                    std::sort(all.begin(), all.begin() + K);
+                    std::copy(all.begin(), all.begin() + K, sel.begin() + row*K);
+                }
+                ggml_backend_tensor_set(t, sel.data(), 0, sel.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "m") == 0) {
+                // mostly 0; the last row masks a run of cells (a row with fewer than K causal keys)
+                std::vector<float> mf(kv*nr, 0.0f);
+                for (int64_t j = kv/2; j < kv; ++j) {
+                    mf[(nr - 1)*kv + j] = nr > 1 ? -INFINITY : 0.0f;
+                }
+                ggml_backend_tensor_set(t, mf.data(), 0, mf.size()*sizeof(float));
+            } else if (strcmp(t->name, "s") == 0) {
+                init_tensor_uniform(t, 0.5f, 2.0f);
+            } else if (strcmp(t->name, "q_lat") == 0) {
+                init_tensor_uniform(t, -0.5f, 0.5f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // Deserializable generic test case
 struct input_tensor {
     ggml_type type;
@@ -9242,6 +9652,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_cpy(type, type, {k*nk, 2, 3, 4}, {-1,-1,-1,-1}, {0, 3, 1, 2}, {0, 2, 1, 3}));
         }
     }
+
+    test_cases.emplace_back(new test_cpy_bf16_round_trip({256, 4, 1, 1}));
+    test_cases.emplace_back(new test_cpy_bf16_round_trip({1000, 3, 2, 1}));
 
     for (ggml_type type_src : {GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_F32}) {
         for (ggml_type type_dst : all_types) {
@@ -10670,6 +11083,60 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_lightning_indexer(128, 64, kv, 32, 4, 1, type_K));
         }
     }
+
+    // mallard_indexer_topk: decode / verify widths, ReLU-zero ties at the k-th value (top_k 1000 of 1024), rows with
+    // fewer unmasked cells than top_k, f32 / f16 / q8_0 keys
+    for (ggml_type type_K : { GGML_TYPE_Q8_0, GGML_TYPE_F32, GGML_TYPE_F16 }) {
+        for (int64_t nr : { 1, 3, 8 }) {
+            test_cases.emplace_back(new test_mallard_indexer_topk(128, 4, 1024,  nr, 1000, type_K));
+            test_cases.emplace_back(new test_mallard_indexer_topk(128, 4, 1024,  nr, 64,   type_K, GGML_TYPE_F16));
+            test_cases.emplace_back(new test_mallard_indexer_topk(128, 4, 8197,  nr, 4096, type_K));
+        }
+    }
+    test_cases.emplace_back(new test_rope_bf16_round({128, 4, 3, 1}, 64));
+    test_cases.emplace_back(new test_rope_bf16_round({64, 4, 2, 1}, 64));
+    test_cases.emplace_back(new test_rope_shared(128, 3, 64, false));
+    test_cases.emplace_back(new test_rope_shared(128, 3, 64, true));
+    test_cases.emplace_back(new test_rope_shared(256, 1, 64, true));
+    test_cases.emplace_back(new test_rope_shared(128, 2, 128, false));
+    for (bool bf16 : {true, false}) {
+        test_cases.emplace_back(new test_mallard_knorm(256, 4, 1, 64, bf16));
+        test_cases.emplace_back(new test_mallard_knorm(256, 4, 3, 64, bf16));
+    }
+    test_cases.emplace_back(new test_mallard_knorm(256, 4, 300, 64, true));
+    test_cases.emplace_back(new test_mallard_indexer_topk(128, 4, 4096,   2, 4096));
+    test_cases.emplace_back(new test_mallard_indexer_topk(128, 4, 16384,  2, 4096)); // CUDA: 8 CTAs per row
+    test_cases.emplace_back(new test_mallard_indexer_topk(128, 4, 16385,  1, 4096)); // CUDA: 9 CTAs, a 1-key chunk
+    test_cases.emplace_back(new test_mallard_indexer_topk(128, 4, 40000,  4, 4096));
+    test_cases.emplace_back(new test_mallard_indexer_topk(128, 4, 131072, 1, 4096));
+    test_cases.emplace_back(new test_mallard_indexer_topk(64,  8, 20000,  5, 512));
+
+    // mallard_sparse_attn: 9B (16 heads, 4 groups, ranks 512-1024) and 27B (24 heads) geometries
+    for (int64_t r : { 512, 768, 1024 }) {
+        for (int64_t nr : { 1, 4 }) {
+            test_cases.emplace_back(new test_mallard_sparse_attn(r, 16, 4, 64, 6000, 4096, nr));
+        }
+    }
+    test_cases.emplace_back(new test_mallard_sparse_attn(640, 24, 4, 64, 5000, 4096, 2));
+    test_cases.emplace_back(new test_mallard_sparse_attn(1024, 24, 4, 64, 300, 64, 3));
+    // prefill-sized ubatches (CUDA: one CTA per row; v16 at 16 x r1024 and 24 x r640, v9 elsewhere), incl. a last row
+    // with masked cells inside its selection and selections that are not a whole number of key tiles
+    for (int64_t r : { 512, 768, 1024 }) {
+        test_cases.emplace_back(new test_mallard_sparse_attn(r, 16, 4, 64, 6000, 4096, 33));
+    }
+    test_cases.emplace_back(new test_mallard_sparse_attn(640,  24, 4, 64, 5000, 4096, 40));
+    test_cases.emplace_back(new test_mallard_sparse_attn(1024, 24, 4, 64, 5000, 4096, 17));
+    test_cases.emplace_back(new test_mallard_sparse_attn(1024, 16, 4, 64, 3000, 1000, 64));
+    test_cases.emplace_back(new test_mallard_sparse_attn(640,  24, 4, 64, 3000, 1000, 64));
+    test_cases.emplace_back(new test_mallard_sparse_attn(512,   8, 4, 64, 2000, 600,  20));
+    // mallard_indexer_topk with prompt-sized ubatches (CUDA: tensor-core scores for q8_0 keys; the rows go in chunks
+    // of a bounded score buffer at 131k)
+    test_cases.emplace_back(new test_mallard_indexer_topk(128, 4, 8192,   300, 4096));
+    test_cases.emplace_back(new test_mallard_indexer_topk(128, 4, 8197,   33,  4096, GGML_TYPE_Q8_0, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_mallard_indexer_topk(128, 4, 5000,   70,  1000, GGML_TYPE_F32));
+    test_cases.emplace_back(new test_mallard_indexer_topk(64,  8, 20000,  40,  512));
+    test_cases.emplace_back(new test_mallard_indexer_topk(128, 1, 3000,   130, 600));
+    test_cases.emplace_back(new test_mallard_indexer_topk(128, 4, 131072, 520, 4096));
 
     return test_cases;
 }
