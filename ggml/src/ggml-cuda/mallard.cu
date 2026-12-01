@@ -1103,11 +1103,16 @@ static __host__ __device__ inline msa_smem msa_layout(const int rec_bytes, const
 // fit in registers (QLO: up to 16 fragments per lane), otherwise q~ alone is rounded to f16. P is scaled by 2^12
 // before splitting (exact; it keeps the lo halves of small weights out of f16 subnormals) and the partials are scaled
 // back. The rope term is fp32 (j ascending) and read straight from the staged codes.
+// PM (precise mode, EX only): the f32 accumulator of a tensor-core MMA is not IEEE-rounded, so its error grows with the
+// length of an accumulation chain. PM >= 1: each 32-key tile's c^T P goes into a fresh accumulator, added to the
+// running o~ with an fp32 fma (o~ * alpha + tile). PM 2 also gives each 16-lane latent slice of the scores a fresh
+// accumulator, summed with fp32 adds.
 static constexpr float MSA_PSCALE = 4096.0f;
 
-template <int TPW, int NT, bool EX>
+template <int TPW, int NT, bool EX, int PM>
 static __global__ void __launch_bounds__(MSA_THREADS, 1) k_mallard_sparse_attn(const mallard_attn_args a) {
 #ifdef MALLARD_AMPERE_DEVICE
+    static_assert(EX || PM == 0, "precise mode needs the hi/lo split path");
     constexpr bool QLO = EX && TPW*NT <= 16;
     extern __shared__ __align__(16) uint8_t msa_sm[];
     const int row = blockIdx.y, split = blockIdx.x;
@@ -1317,10 +1322,23 @@ static __global__ void __launch_bounds__(MSA_THREADS, 1) k_mallard_sparse_attn(c
                     msa_split_h2(v3.x, v3.y, ah[3], al[3]);
 #pragma unroll
                     for (int nt = 0; nt < NT; ++nt) {
-                        msa_mma16816(sc[nt], ah, qb[tt][nt][0], qb[tt][nt][1]);
-                        msa_mma16816(sc[nt], al, qb[tt][nt][0], qb[tt][nt][1]);
-                        if constexpr (QLO) {
-                            msa_mma16816(sc[nt], ah, qbl[tt][nt][0], qbl[tt][nt][1]);
+                        if constexpr (PM >= 2) {
+                            float f[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                            msa_mma16816(f, ah, qb[tt][nt][0], qb[tt][nt][1]);
+                            msa_mma16816(f, al, qb[tt][nt][0], qb[tt][nt][1]);
+                            if constexpr (QLO) {
+                                msa_mma16816(f, ah, qbl[tt][nt][0], qbl[tt][nt][1]);
+                            }
+#pragma unroll
+                            for (int i = 0; i < 4; ++i) {
+                                sc[nt][i] = __fadd_rn(sc[nt][i], f[i]);
+                            }
+                        } else {
+                            msa_mma16816(sc[nt], ah, qb[tt][nt][0], qb[tt][nt][1]);
+                            msa_mma16816(sc[nt], al, qb[tt][nt][0], qb[tt][nt][1]);
+                            if constexpr (QLO) {
+                                msa_mma16816(sc[nt], ah, qbl[tt][nt][0], qbl[tt][nt][1]);
+                            }
                         }
                     }
                 } else {
@@ -1436,50 +1454,51 @@ static __global__ void __launch_bounds__(MSA_THREADS, 1) k_mallard_sparse_attn(c
         __syncthreads(); // ---- S5
 
         // ---- o~^T[slice, head] = alpha * o~^T + c^T P, latent as M, keys as K
+        if constexpr (PM >= 1) {
+            // P fragments of both k-steps first, then per latent tile a fresh accumulator over the tile's 32 keys
+            uint32_t pf[MSA_KT/16][NT][2], pfl[MSA_KT/16][NT][2];
 #pragma unroll
-        for (int nt = 0; nt < NT; ++nt) {
-            const float al0 = s_alpha[nt*8 + 2*t4], al1 = s_alpha[nt*8 + 2*t4 + 1];
+            for (int ks = 0; ks < MSA_KT/16; ++ks) {
+                const int kb = ks*16 + 2*t4;
 #pragma unroll
-            for (int tt = 0; tt < TPW; ++tt) {
-                acc[tt][nt][0] *= al0;
-                acc[tt][nt][1] *= al1;
-                acc[tt][nt][2] *= al0;
-                acc[tt][nt][3] *= al1;
-            }
-        }
-#pragma unroll
-        for (int ks = 0; ks < MSA_KT/16; ++ks) {
-            const int kb = ks*16 + 2*t4;
-            uint32_t bf[NT][2];
-            uint32_t bfl[EX ? NT : 1][2];
-#pragma unroll
-            for (int nt = 0; nt < NT; ++nt) {
-                if constexpr (EX) {
+                for (int nt = 0; nt < NT; ++nt) {
                     const float * pr = s_ptf + (nt*8 + gid)*MSA_PT_LD;
                     const float2 p0 = *reinterpret_cast<const float2 *>(pr + kb);
                     const float2 p8 = *reinterpret_cast<const float2 *>(pr + kb + 8);
-                    msa_split_h2(p0.x, p0.y, bf[nt][0], bfl[nt][0]);
-                    msa_split_h2(p8.x, p8.y, bf[nt][1], bfl[nt][1]);
-                } else {
-                    const __half * pr = s_pt + (nt*8 + gid)*MSA_PT_LD;
-                    bf[nt][0] = *reinterpret_cast<const uint32_t *>(pr + kb);
-                    bf[nt][1] = *reinterpret_cast<const uint32_t *>(pr + kb + 8);
+                    msa_split_h2(p0.x, p0.y, pf[ks][nt][0], pfl[ks][nt][0]);
+                    msa_split_h2(p8.x, p8.y, pf[ks][nt][1], pfl[ks][nt][1]);
                 }
             }
-            const uint8_t * r0 = recs + static_cast<size_t>(kb)*rld;
-            const uint8_t * r1 = r0 + rld;
-            const uint8_t * r8 = r0 + static_cast<size_t>(8)*rld;
-            const uint8_t * r9 = r8 + rld;
+            float alf[NT][2];
+#pragma unroll
+            for (int nt = 0; nt < NT; ++nt) {
+                alf[nt][0] = s_alpha[nt*8 + 2*t4];
+                alf[nt][1] = s_alpha[nt*8 + 2*t4 + 1];
+            }
 #pragma unroll
             for (int tt = 0; tt < TPW; ++tt) {
                 const int t = warp*TPW + tt;
                 const int b = t >> 1, hi = t & 1;
-                float a0, a8, b0, b8, c0, c8, d0, d8;
-                msa_pv_vals(r0, b, hi, gid, a0, a8);
-                msa_pv_vals(r1, b, hi, gid, b0, b8);
-                msa_pv_vals(r8, b, hi, gid, c0, c8);
-                msa_pv_vals(r9, b, hi, gid, d0, d8);
-                if constexpr (EX) {
+                float f[NT][4];
+#pragma unroll
+                for (int nt = 0; nt < NT; ++nt) {
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        f[nt][i] = 0.0f;
+                    }
+                }
+#pragma unroll
+                for (int ks = 0; ks < MSA_KT/16; ++ks) {
+                    const int kb = ks*16 + 2*t4;
+                    const uint8_t * r0 = recs + static_cast<size_t>(kb)*rld;
+                    const uint8_t * r1 = r0 + rld;
+                    const uint8_t * r8 = r0 + static_cast<size_t>(8)*rld;
+                    const uint8_t * r9 = r8 + rld;
+                    float a0, a8, b0, b8, c0, c8, d0, d8;
+                    msa_pv_vals(r0, b, hi, gid, a0, a8);
+                    msa_pv_vals(r1, b, hi, gid, b0, b8);
+                    msa_pv_vals(r8, b, hi, gid, c0, c8);
+                    msa_pv_vals(r9, b, hi, gid, d0, d8);
                     uint32_t ah[4], al[4];
                     msa_split_h2(a0, b0, ah[0], al[0]);
                     msa_split_h2(a8, b8, ah[1], al[1]);
@@ -1487,19 +1506,85 @@ static __global__ void __launch_bounds__(MSA_THREADS, 1) k_mallard_sparse_attn(c
                     msa_split_h2(c8, d8, ah[3], al[3]);
 #pragma unroll
                     for (int nt = 0; nt < NT; ++nt) {
-                        msa_mma16816(acc[tt][nt], ah, bf[nt][0], bf[nt][1]);
-                        msa_mma16816(acc[tt][nt], al, bf[nt][0], bf[nt][1]);
-                        msa_mma16816(acc[tt][nt], ah, bfl[nt][0], bfl[nt][1]);
+                        msa_mma16816(f[nt], ah, pf[ks][nt][0], pf[ks][nt][1]);
+                        msa_mma16816(f[nt], al, pf[ks][nt][0], pf[ks][nt][1]);
+                        msa_mma16816(f[nt], ah, pfl[ks][nt][0], pfl[ks][nt][1]);
                     }
-                } else {
-                    uint32_t af[4];
-                    af[0] = msa_pack_h2(a0, b0);
-                    af[1] = msa_pack_h2(a8, b8);
-                    af[2] = msa_pack_h2(c0, d0);
-                    af[3] = msa_pack_h2(c8, d8);
+                }
 #pragma unroll
-                    for (int nt = 0; nt < NT; ++nt) {
-                        msa_mma16816(acc[tt][nt], af, bf[nt][0], bf[nt][1]);
+                for (int nt = 0; nt < NT; ++nt) {
+                    acc[tt][nt][0] = __fmaf_rn(acc[tt][nt][0], alf[nt][0], f[nt][0]);
+                    acc[tt][nt][1] = __fmaf_rn(acc[tt][nt][1], alf[nt][1], f[nt][1]);
+                    acc[tt][nt][2] = __fmaf_rn(acc[tt][nt][2], alf[nt][0], f[nt][2]);
+                    acc[tt][nt][3] = __fmaf_rn(acc[tt][nt][3], alf[nt][1], f[nt][3]);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int nt = 0; nt < NT; ++nt) {
+                const float al0 = s_alpha[nt*8 + 2*t4], al1 = s_alpha[nt*8 + 2*t4 + 1];
+#pragma unroll
+                for (int tt = 0; tt < TPW; ++tt) {
+                    acc[tt][nt][0] *= al0;
+                    acc[tt][nt][1] *= al1;
+                    acc[tt][nt][2] *= al0;
+                    acc[tt][nt][3] *= al1;
+                }
+            }
+#pragma unroll
+            for (int ks = 0; ks < MSA_KT/16; ++ks) {
+                const int kb = ks*16 + 2*t4;
+                uint32_t bf[NT][2];
+                uint32_t bfl[EX ? NT : 1][2];
+#pragma unroll
+                for (int nt = 0; nt < NT; ++nt) {
+                    if constexpr (EX) {
+                        const float * pr = s_ptf + (nt*8 + gid)*MSA_PT_LD;
+                        const float2 p0 = *reinterpret_cast<const float2 *>(pr + kb);
+                        const float2 p8 = *reinterpret_cast<const float2 *>(pr + kb + 8);
+                        msa_split_h2(p0.x, p0.y, bf[nt][0], bfl[nt][0]);
+                        msa_split_h2(p8.x, p8.y, bf[nt][1], bfl[nt][1]);
+                    } else {
+                        const __half * pr = s_pt + (nt*8 + gid)*MSA_PT_LD;
+                        bf[nt][0] = *reinterpret_cast<const uint32_t *>(pr + kb);
+                        bf[nt][1] = *reinterpret_cast<const uint32_t *>(pr + kb + 8);
+                    }
+                }
+                const uint8_t * r0 = recs + static_cast<size_t>(kb)*rld;
+                const uint8_t * r1 = r0 + rld;
+                const uint8_t * r8 = r0 + static_cast<size_t>(8)*rld;
+                const uint8_t * r9 = r8 + rld;
+#pragma unroll
+                for (int tt = 0; tt < TPW; ++tt) {
+                    const int t = warp*TPW + tt;
+                    const int b = t >> 1, hi = t & 1;
+                    float a0, a8, b0, b8, c0, c8, d0, d8;
+                    msa_pv_vals(r0, b, hi, gid, a0, a8);
+                    msa_pv_vals(r1, b, hi, gid, b0, b8);
+                    msa_pv_vals(r8, b, hi, gid, c0, c8);
+                    msa_pv_vals(r9, b, hi, gid, d0, d8);
+                    if constexpr (EX) {
+                        uint32_t ah[4], al[4];
+                        msa_split_h2(a0, b0, ah[0], al[0]);
+                        msa_split_h2(a8, b8, ah[1], al[1]);
+                        msa_split_h2(c0, d0, ah[2], al[2]);
+                        msa_split_h2(c8, d8, ah[3], al[3]);
+#pragma unroll
+                        for (int nt = 0; nt < NT; ++nt) {
+                            msa_mma16816(acc[tt][nt], ah, bf[nt][0], bf[nt][1]);
+                            msa_mma16816(acc[tt][nt], al, bf[nt][0], bf[nt][1]);
+                            msa_mma16816(acc[tt][nt], ah, bfl[nt][0], bfl[nt][1]);
+                        }
+                    } else {
+                        uint32_t af[4];
+                        af[0] = msa_pack_h2(a0, b0);
+                        af[1] = msa_pack_h2(a8, b8);
+                        af[2] = msa_pack_h2(c0, d0);
+                        af[3] = msa_pack_h2(c8, d8);
+#pragma unroll
+                        for (int nt = 0; nt < NT; ++nt) {
+                            msa_mma16816(acc[tt][nt], af, bf[nt][0], bf[nt][1]);
+                        }
                     }
                 }
             }
@@ -1546,13 +1631,15 @@ static __global__ void __launch_bounds__(MSA_THREADS, 1) k_mallard_sparse_attn(c
 }
 
 // grid (n_rows, H, ceil(r / 256)): exp-weighted merge of the split partials (thread s < n_splits loads split s's
-// (m, l); the weights are reduced in a fixed order)
+// (m, l); the weights are reduced in a fixed order). P64: the weights, their sum and the weighted partial sums in fp64.
+template <bool P64>
 static __global__ void __launch_bounds__(256) k_mallard_sparse_attn_reduce(const mallard_attn_args a) {
 #ifdef MALLARD_AMPERE_DEVICE
-    __shared__ float s_w[MSA_MAX_SPLITS];
+    using wt = typename std::conditional<P64, double, float>::type;
+    __shared__ wt    s_w[MSA_MAX_SPLITS];
     __shared__ float s_l[MSA_MAX_SPLITS];
     __shared__ float s_red[8];
-    __shared__ float s_inv;
+    __shared__ wt    s_inv;
     const int row = blockIdx.x, h = blockIdx.y, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int H = a.H, r = a.r, ns = a.n_splits;
     const long long base = static_cast<long long>(row)*ns*H;
@@ -1579,25 +1666,48 @@ static __global__ void __launch_bounds__(256) k_mallard_sparse_attn_reduce(const
     __syncthreads();
     M = s_red[0];
     if (tid < ns) {
-        s_w[tid] = l > 0.0f ? expf(m - M) : 0.0f;
+        if constexpr (P64) {
+            s_w[tid] = l > 0.0f ? exp(static_cast<double>(m) - static_cast<double>(M)) : 0.0;
+        } else {
+            s_w[tid] = l > 0.0f ? expf(m - M) : 0.0f;
+        }
         s_l[tid] = l;
     }
     __syncthreads();
     if (tid == 0) {
-        float Lsum = 0.0f;
-        for (int s2 = 0; s2 < ns; ++s2) {
-            Lsum = __fadd_rn(Lsum, __fmul_rn(s_w[s2], s_l[s2]));
+        if constexpr (P64) {
+            double Lsum = 0.0;
+            for (int s2 = 0; s2 < ns; ++s2) {
+                Lsum = __fma_rn(s_w[s2], static_cast<double>(s_l[s2]), Lsum);
+            }
+            s_inv = Lsum > 0.0 ? 1.0/Lsum : 0.0;
+        } else {
+            float Lsum = 0.0f;
+            for (int s2 = 0; s2 < ns; ++s2) {
+                Lsum = __fadd_rn(Lsum, __fmul_rn(s_w[s2], s_l[s2]));
+            }
+            s_inv = Lsum > 0.0f ? __frcp_rn(Lsum) : 0.0f;
         }
-        s_inv = Lsum > 0.0f ? __frcp_rn(Lsum) : 0.0f;
     }
     __syncthreads();
-    const float inv = s_inv;
+    const wt inv = s_inv;
     const int i = blockIdx.z*blockDim.x + tid;
     if (i >= r) {
         return;
     }
     const float * po = a.part_o + (base + h)*r + i;
     const long long stride = static_cast<long long>(H)*r;
+    if constexpr (P64) {
+        double acc = 0.0;
+#pragma unroll 8
+        for (int s2 = 0; s2 < ns; ++s2) {
+            const double w = s_w[s2];
+            const float  v = po[s2*stride];
+            acc = w != 0.0 ? __fma_rn(w, static_cast<double>(v), acc) : acc;
+        }
+        a.out[(static_cast<long long>(h)*a.n_rows + row)*r + i] = static_cast<float>(acc*inv);
+        return;
+    }
     float acc = 0.0f;
 #pragma unroll 8
     for (int s2 = 0; s2 < ns; ++s2) {
@@ -1645,11 +1755,34 @@ bool ggml_cuda_mallard_sparse_attn_supported(int device, const ggml_tensor * dst
     return L.total <= ggml_cuda_info().devices[device].smpbo;
 }
 
-template <int TPW, int NT, bool EX>
+template <int TPW, int NT, bool EX, int PM>
 static void mallard_sparse_attn_launch(const mallard_attn_args & a, const size_t smem, cudaStream_t stream) {
     static size_t attr_set[GGML_CUDA_MAX_DEVICES] = {};
-    mallard_smem_attr((const void *) k_mallard_sparse_attn<TPW, NT, EX>, attr_set, smem);
-    k_mallard_sparse_attn<TPW, NT, EX><<<dim3(a.n_splits, a.n_rows), MSA_THREADS, smem, stream>>>(a);
+    mallard_smem_attr((const void *) k_mallard_sparse_attn<TPW, NT, EX, PM>, attr_set, smem);
+    k_mallard_sparse_attn<TPW, NT, EX, PM><<<dim3(a.n_splits, a.n_rows), MSA_THREADS, smem, stream>>>(a);
+}
+
+// GGML_CUDA_MALLARD_ATTN_PRECISE: 0 = plain MMA chains and an fp32 split merge; 1 (default) = a fresh MMA accumulator
+// per 32-key tile of c^T P and the split merge in fp64; 2 = as 1 plus a fresh accumulator per latent slice of the scores
+static int mallard_attn_precise() {
+    static const int mode = [] {
+        const char * v = getenv("GGML_CUDA_MALLARD_ATTN_PRECISE");
+        return v && *v ? std::max(0, std::min(2, atoi(v))) : 1;
+    }();
+    return mode;
+}
+
+template <int TPW, int NT>
+static void mallard_sparse_attn_launch_pm(const mallard_attn_args & a, const size_t smem, cudaStream_t stream, const bool ex) {
+    if (!ex) {
+        mallard_sparse_attn_launch<TPW, NT, false, 0>(a, smem, stream);
+        return;
+    }
+    switch (mallard_attn_precise()) {
+        case 0:  mallard_sparse_attn_launch<TPW, NT, true, 0>(a, smem, stream); break;
+        case 1:  mallard_sparse_attn_launch<TPW, NT, true, 1>(a, smem, stream); break;
+        default: mallard_sparse_attn_launch<TPW, NT, true, 2>(a, smem, stream); break;
+    }
 }
 
 // GGML_CUDA_MALLARD_ATTN_F16=1: plain f16 products (q~, latent and P rounded to f16) instead of the hi/lo split
@@ -1665,9 +1798,9 @@ template <int TPW>
 static void mallard_sparse_attn_launch_nt(const mallard_attn_args & a, const size_t smem, cudaStream_t stream) {
     const bool ex = !mallard_attn_f16();
     switch ((a.H + 7)/8) {
-        case 1: ex ? mallard_sparse_attn_launch<TPW, 1, true>(a, smem, stream) : mallard_sparse_attn_launch<TPW, 1, false>(a, smem, stream); break;
-        case 2: ex ? mallard_sparse_attn_launch<TPW, 2, true>(a, smem, stream) : mallard_sparse_attn_launch<TPW, 2, false>(a, smem, stream); break;
-        case 3: ex ? mallard_sparse_attn_launch<TPW, 3, true>(a, smem, stream) : mallard_sparse_attn_launch<TPW, 3, false>(a, smem, stream); break;
+        case 1: mallard_sparse_attn_launch_pm<TPW, 1>(a, smem, stream, ex); break;
+        case 2: mallard_sparse_attn_launch_pm<TPW, 2>(a, smem, stream, ex); break;
+        case 3: mallard_sparse_attn_launch_pm<TPW, 3>(a, smem, stream, ex); break;
         default: GGML_ABORT("mallard_sparse_attn: unsupported head count %d", a.H);
     }
 }
@@ -1731,7 +1864,11 @@ void ggml_cuda_mallard_sparse_attn(ggml_backend_cuda_context & ctx, ggml_tensor 
         default: GGML_ABORT("mallard_sparse_attn: unsupported rank %d", a.r);
     }
     CUDA_CHECK(cudaGetLastError());
-    k_mallard_sparse_attn_reduce<<<dim3(a.n_rows, a.H, (a.r + 255)/256), 256, 0, stream>>>(a);
+    if (mallard_attn_precise() != 0) {
+        k_mallard_sparse_attn_reduce<true><<<dim3(a.n_rows, a.H, (a.r + 255)/256), 256, 0, stream>>>(a);
+    } else {
+        k_mallard_sparse_attn_reduce<false><<<dim3(a.n_rows, a.H, (a.r + 255)/256), 256, 0, stream>>>(a);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

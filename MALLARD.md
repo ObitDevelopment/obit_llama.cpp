@@ -245,7 +245,11 @@ the stock-op chain for it instead (and on other backends).
 
 `LLAMA_MALLARD_FUSED_INDEXER=0` / `LLAMA_MALLARD_FUSED_ATTN=0` fall back to the stock-op chains (for parity runs).
 `GGML_CUDA_MALLARD_ATTN_F16=1` makes the read round q~, c and P to f16 once instead of splitting them (o_lat error ~1e-4 relative, which W_uv / W_o grow to ~2e-3 at the attention
-output). `GGML_CUDA_MALLARD_TOPK_COOP=0` launches the top-k without the cooperative-launch guarantee (its CTAs then
+output). `GGML_CUDA_MALLARD_ATTN_PRECISE` sets how the read accumulates (experimental): 0 = one tensor-core
+accumulator chain per split and an fp32 split merge; 1 (default) = a fresh accumulator per 32-key tile of c^T P,
+added to the running output with an fp32 fma, and the split merge in fp64; 2 = as 1, plus a fresh accumulator per
+16-lane latent slice of the scores. A tensor core's f32 accumulator is not IEEE-rounded, so a long chain loses
+accuracy. `GGML_CUDA_MALLARD_TOPK_COOP=0` launches the top-k without the cooperative-launch guarantee (its CTAs then
 rely on all of them being resident, which the launch size already ensures). `GGML_CUDA_MALLARD_TOPK_CPR` and
 `GGML_CUDA_MALLARD_ATTN_MIN_KEYS` override the CTA split of the top-k and of the read (tuning only).
 
@@ -761,6 +765,9 @@ A40, UD-Q4_K_XL target, Q8_0 head, greedy, 9 prompts (3 code, 3 prose, 3 tool-ca
    - The release's long-context quality evaluations (RULER, LongBench) are unaffected as measured.
    - What it means in practice: decode-vs-prefill or engine-vs-engine logit checks at long context need several rows
      and a per-window view. A single 32k row can read KL 0.4 with nothing wrong.
+   - The `llama-perplexity` 99.9% KLD at 32k is trajectory-sensitive for the same reason. Turning TF32 on or off in
+     unrelated ops (`NVIDIA_TF32_OVERRIDE=0`) moves it by about 20% for the same build. Gates on it therefore compare
+     an arm against a floor measured in the same run against the same base, not against a fixed number.
 
 10. **Sparse read: dequantising (v1, the one shipped) vs factorised (v2, removed) at 131k.** v2 entered the MMAs with
     the q4_1 codes as exact f16 integers and applied the block scale and offset around the products; it was dropped
