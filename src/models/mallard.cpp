@@ -529,40 +529,44 @@ ggml_tensor * llama_model_mallard::graph::build_layer_attn_mla(
             kr_g = ggml_reshape_4d(ctx0, kr_g, rot, G, k, nb);
             kr_g = ggml_cont(ctx0, ggml_permute(ctx0, kr_g, 0, 2, 1, 3));                    // [rot, k, G, nb]
 
-            // queries of the block as [., 1, H, nb]
-            ggml_tensor * q_lat_b = ggml_cont(ctx0, ggml_view_4d(ctx0, q_lat, r, 1, H, nb,
-                    q_lat->nb[1], q_lat->nb[2], q_lat->nb[1], t0*q_lat->nb[1]));             // [r, 1, H, nb]
-            ggml_tensor * q_rope_b = ggml_cont(ctx0, ggml_view_4d(ctx0, q, rot, 1, H, nb,
-                    q->nb[2], q->nb[1], q->nb[2], t0*q->nb[2]));                             // [rot, 1, H, nb]
+            // queries of the block with the heads in the GEMM's N dimension (one [k x H] GEMM per query row, not
+            // H matrix-vector products): q~ [r, H, 1, nb]; q^R [rot, rep, G, nb] (head h = g*rep + j)
+            ggml_tensor * q_lat_b = ggml_cont(ctx0, ggml_view_4d(ctx0, q_lat, r, H, 1, nb,
+                    q_lat->nb[2], q_lat->nb[1], q_lat->nb[1], t0*q_lat->nb[1]));             // [r, H, 1, nb]
+            ggml_tensor * q_rope_b = ggml_cont(ctx0, ggml_view_4d(ctx0, q, rot, rep, G, nb,
+                    q->nb[1], q->nb[1]*rep, q->nb[2], t0*q->nb[2]));                         // [rot, rep, G, nb]
 
-            ggml_tensor * kq = ggml_mul_mat(ctx0, c_g, q_lat_b);                              // [k, 1, H, nb]
+            ggml_tensor * kq = ggml_mul_mat(ctx0, c_g, q_lat_b);                              // [k, H, 1, nb]
             ggml_mul_mat_set_prec(kq, GGML_PREC_F32);
 
-            // s_g of each selected key, per head: [k, 1, H, nb]
+            // s_g of each selected key, per head: [k, H, 1, nb]
             ggml_tensor * sg = ggml_get_rows(ctx0, s2, idx);                                  // [G, k*nb]
             sg = ggml_reshape_3d(ctx0, sg, 1, G, k*nb);
             sg = ggml_repeat_4d(ctx0, sg, rep, G, k*nb, 1);                                   // [rep, G, k*nb]
             sg = ggml_reshape_2d(ctx0, sg, H, k*nb);
             sg = ggml_cont(ctx0, ggml_transpose(ctx0, sg));                                    // [k*nb, H]
             sg = ggml_reshape_4d(ctx0, sg, k, nb, H, 1);
-            sg = ggml_cont(ctx0, ggml_permute(ctx0, sg, 0, 3, 2, 1));                         // [k, 1, H, nb]
+            sg = ggml_cont(ctx0, ggml_permute(ctx0, sg, 0, 3, 1, 2));                         // [k, H, 1, nb]
             kq = ggml_mul(ctx0, kq, sg);
 
-            ggml_tensor * kq_rope = ggml_mul_mat(ctx0, kr_g, q_rope_b);                       // [k, 1, H, nb]
+            ggml_tensor * kq_rope = ggml_mul_mat(ctx0, kr_g, q_rope_b);                       // [k, rep, G, nb]
             ggml_mul_mat_set_prec(kq_rope, GGML_PREC_F32);
-            kq = ggml_add(ctx0, kq, kq_rope);
+            kq = ggml_add(ctx0, kq, ggml_reshape_4d(ctx0, kq_rope, k, H, 1, nb));
             cb(kq, "kq", il);
 
             // the causal mask at the selected cells
             ggml_tensor * m_g = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, m_b, 1, n_kv, nb), top_k); // [1, k, nb]
             m_g = ggml_reshape_4d(ctx0, m_g, k, 1, 1, nb);
 
+            // softmax per (row, head): the mask is per row, broadcast over the heads in dim 2
+            kq = ggml_reshape_4d(ctx0, kq, k, 1, H, nb);
             kq = ggml_soft_max_ext(ctx0, kq, m_g, kq_scale, 0.0f);
+            kq = ggml_reshape_4d(ctx0, kq, k, H, 1, nb);
             cb(kq, "kq_soft_max", il);
 
             ggml_tensor * c_t = ggml_cont(ctx0, ggml_transpose(ctx0, c_g));                   // [k, r, 1, nb]
-            ggml_tensor * o_b = ggml_mul_mat(ctx0, c_t, kq);                                  // [r, 1, H, nb]
-            o_b = ggml_cont(ctx0, ggml_permute(ctx0, o_b, 0, 3, 2, 1));                       // [r, nb, H, 1]
+            ggml_tensor * o_b = ggml_mul_mat(ctx0, c_t, kq);                                  // [r, H, 1, nb]
+            o_b = ggml_cont(ctx0, ggml_permute(ctx0, o_b, 0, 2, 3, 1));                       // [r, nb, H, 1]
             o_lat = o_lat ? ggml_concat(ctx0, o_lat, o_b, 1) : o_b;
         }
         cb(o_lat, "o_lat", il);                                                               // [r, n_tps, H]
