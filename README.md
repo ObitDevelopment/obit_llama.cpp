@@ -23,28 +23,31 @@ This fork runs Obit Mallard 1.0 (9B and 27B): Qwen3.5 / Qwen3.8 with the full-at
 latent cache, read through a DSA lightning indexer (top-4096 keys). Design, parity, performance and every switch are in
 [MALLARD.md](MALLARD.md).
 
-**Status: beta (Mallard 1.0, 2026-12-01).** Correct as far as we have tested it; not yet speed-optimized.
+**Status: beta (Mallard 1.0, 2026-12-01).** Not yet speed-optimized: fused CUDA kernels are in progress for Mallard 1.1.
 
-| check (NVIDIA A40, UD-Q4_K_XL) | 9B | 27B |
-|---|---|---|
-| wikitext-2 perplexity at 8k / 32k, this fork on Mallard | 6.79 / 7.11 | 6.36 / 6.31 |
-| same, stock llama.cpp on stock Qwen (3.5-9B / 3.8-27B) | 6.97 / 7.29 | 6.69 / 6.46 |
-| passcode found at 10% / 50% / 90% of a long prompt | 3 / 3 at 101k tokens | 3 / 3 at 64k tokens |
-| 4 concurrent long prompts, server defaults | same answers as `-np 1` | same |
-| GPU memory at the full 262k context, defaults | 7.7 GiB | 20.3 GiB |
+Speed in tokens per second on one NVIDIA A40, UD-Q4_K_XL, `llama-bench -ngl 99` at each context depth. "Stock" is stock
+llama.cpp on stock Qwen3.5-9B / Qwen3.8-27B.
 
-- **Memory:** `llama-server -m <gguf>` with nothing else gives the full 262k context and 4 slots on a 12 GB card (9B)
-  or a 24 GB card (27B), all layers on the GPU. The cache is 1.66 GB at 262k for the 9B (stock Qwen3.5-9B: 8.6 GB).
-- **Speed:** decode is slower than stock llama.cpp on stock Qwen today (9B tg128 at 0 / 8k / 32k depth: 82 / 49 / 40
-  tok/s vs 88 / 84 / 75). Fused CUDA kernels are in progress for Mallard 1.1. Full tables:
-  [MALLARD.md, Performance](MALLARD.md#performance).
+| | depth 0 | 8k | 32k | 131k |
+|---|---|---|---|---|
+| 9B decode (tg128), this fork | 81.6 | 49.2 | 39.9 | 23.0 |
+| 9B decode, stock | 87.8 | 84.1 | 74.9 | 52.2 |
+| 9B prefill (pp512), this fork | 3,416 | 1,759 | 559 | 214 |
+| 9B prefill, stock | 3,671 | 3,544 | 2,971 | 1,816 |
+| 27B decode (tg128), this fork | 28.0 | 17.4 | 15.0 | 9.7 |
+| 27B decode, stock | 30.0 | 29.1 | 27.0 | 20.7 |
+| 27B prefill (pp512), this fork | 1,159 | 641 | 211 | 103 |
+| 27B prefill, stock | 1,227 | 1,173 | 978 | 578 |
+
+- **Headroom:** Mallard's A40 decode limit stays flat with depth (9B: 108 tok/s at depth 0, 105 at 131k), where stock
+  Qwen's falls to 60 at 131k. The kernel work targets that gap: [MALLARD.md, Performance](MALLARD.md#performance).
 - **Speculative decoding:** Qwen's own MTP head works as a draft unchanged: 1.33x on the 9B, 1.80x on the 27B
   ([MALLARD.md section 6.1](MALLARD.md#61-speculative-decoding-with-qwens-mtp-head)).
-- **Port exactness:** KL vs the HF release is 1.6e-3 at 8k (9B), the same size as the release's own noise from a
-  prefill-chunking change ([MALLARD.md section 3.1](MALLARD.md#31-real-model-parity-9b-h100)).
-- **Tested:** CUDA (A40, H100). CPU passes the tiny-model parity gate. Metal, Vulkan, ROCm and SYCL are untested.
-- **Not supported:** flash attention (off for the Mallard layers), context shift. Session save / restore and multi-GPU
-  splits are untested.
+- **Memory:** `llama-server -m <gguf>` with nothing else gives the full 262k context and 4 slots, all layers on the
+  GPU: 7.7 GiB for the 9B (a 12 GB card) and 20.3 GiB for the 27B (a 24 GB card), at UD-Q4_K_XL. The 9B cache is
+  1.66 GB at 262k (stock Qwen3.5-9B: 8.6 GB).
+- **Backends:** tested on CUDA. Metal, Vulkan, ROCm and SYCL are untested. Flash attention (off for the Mallard
+  layers) and context shift are not supported.
 
 ```sh
 # build (CPU: drop -DGGML_CUDA=ON; sm_86 = RTX 30xx / A40, sm_89 = RTX 40xx, sm_90 = H100)
