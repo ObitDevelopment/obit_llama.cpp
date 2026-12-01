@@ -8068,6 +8068,11 @@ struct test_mallard_indexer_topk : public test_case {
         return prefill() ? 1e-3 : 0.0;
     }
 
+    double max_err(ggml_backend_t backend) override {
+        GGML_UNUSED(backend);
+        return max_err();
+    }
+
     double err(const float * a, const float * b, size_t n) override {
         if (!prefill()) {
             double diff = 0.0;
@@ -8339,6 +8344,11 @@ struct test_mallard_sparse_attn : public test_case {
 
     double max_err() override {
         return prefill() ? 2e-3 : max_nmse_err();
+    }
+
+    double max_err(ggml_backend_t backend) override {
+        GGML_UNUSED(backend);
+        return max_err();
     }
 
     double err(const float * a, const float * b, size_t n) override {
