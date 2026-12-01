@@ -331,6 +331,16 @@ int64_t llama_mallard_prefill_block() {
     return b;
 }
 
+// transient budget of the dense (whole-cache, row-blocked) prefill read; LLAMA_MALLARD_PREFILL_DENSE_MB=0 always gathers
+static int64_t llama_mallard_prefill_dense_bytes() {
+    static const int64_t b = [] {
+        const char * v = getenv("LLAMA_MALLARD_PREFILL_DENSE_MB");
+        const int64_t n = (v && *v) ? atoll(v) : 256;
+        return (n > 0 ? n : 0) * 1024 * 1024;
+    }();
+    return b;
+}
+
 static bool mallard_decode_gather() {
     static const bool on = [] {
         const char * v = getenv("LLAMA_MALLARD_DECODE_GATHER");
@@ -457,12 +467,32 @@ ggml_tensor * llama_model_mallard::graph::build_layer_attn_mla(
 
     if (n_kv > (int64_t) hparams.indexer_top_k && ns == 1 && n_tps > MALLARD_GATHER_MAX_TOKENS &&
             mallard_decode_gather() && mallard_prefill_gather()) {
-        // ------------------------------------------------------------ prefill gather, in blocks of query rows
-        // Per block: the indexer and top-k exactly as below (same ops, same tie rule), then the decode gather's read
-        // batched over the block's rows. Nothing here is O(n_tps x n_kv) except the input mask itself.
+        // ------------------------------------------------------------ prefill in blocks of query rows
+        // Per block: the indexer and top-k exactly as below (same ops, same tie rule), then one of two reads:
+        //   dense:  the whole-cache read below, restricted to the block's rows. Its transient is n_kv x rows x heads,
+        //           so the block is sized to a fixed budget; used while that still leaves >= 32 rows per block.
+        //   gather: the decode gather's read batched over the block's rows (k selected latent rows per query). Its
+        //           cost does not grow with n_kv, but it moves k x r floats per query row, so it only wins at long
+        //           context.
+        // Nothing here is O(n_tps x n_kv) except the input mask itself.
         const int64_t k    = hparams.indexer_top_k;
-        const int64_t B    = llama_mallard_prefill_block();
         const float   kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(hd)) : hparams.f_attention_scale;
+
+        const int64_t b_dense = llama_mallard_prefill_dense_bytes() / (n_kv * 16 * H);   // ~4 live f32 [n_kv, rows, H]
+        const bool    dense   = b_dense >= std::min<int64_t>(n_tps, 32);
+        const int64_t B       = dense ? std::min<int64_t>(b_dense, n_tps) : llama_mallard_prefill_block();
+
+        ggml_tensor * c_all = nullptr, * kr_all = nullptr, * c_t_all = nullptr, * s_h = nullptr;
+        if (dense) {
+            c_all   = mallard_f32(ctx0, ggml_view_2d(ctx0, k_all, r, n_kv, k_all->nb[2], 0));            // [r, n_kv]
+            kr_all  = mallard_f32(ctx0, ggml_view_3d(ctx0, k_all, rot, n_kv, G,
+                    k_all->nb[2], ggml_row_size(k_all->type, rot), ggml_row_size(k_all->type, r)));        // [rot, n_kv, G]
+            c_t_all = ggml_cont(ctx0, ggml_transpose(ctx0, c_all));                                        // [n_kv, r]
+            ggml_tensor * sf = ggml_reshape_4d(ctx0, ggml_cont(ctx0, mallard_f32(ctx0, s_all)), 1, G, n_kv, 1);
+            sf  = ggml_repeat_4d(ctx0, sf, rep, G, n_kv, 1);                                               // h = g*rep + j
+            sf  = ggml_cont(ctx0, ggml_transpose(ctx0, ggml_reshape_2d(ctx0, sf, H, n_kv)));               // [n_kv, H]
+            s_h = ggml_reshape_3d(ctx0, sf, n_kv, 1, H);                                                   // [n_kv, 1, H]
+        }
 
         ggml_tensor * ki_all = mctx_idx->get_k(ctx0, il); // [d_idx, 1, n_kv, 1]
         ki_all = ggml_view_2d(ctx0, ki_all, d_idx, n_kv, ki_all->nb[2], 0);
@@ -487,7 +517,17 @@ ggml_tensor * llama_model_mallard::graph::build_layer_attn_mla(
         ggml_tensor * kr_rows = ggml_view_2d(ctx0, k_all, G * rot, n_kv, k_all->nb[2], ggml_row_size(k_all->type, r));
         ggml_tensor * s2      = ggml_view_2d(ctx0, s_all, G,       n_kv, s_all->nb[2], 0);   // [G, n_kv]
 
-        ggml_tensor * o_lat = nullptr;
+        // o_lat = the blocks' outputs concatenated along the rows, merged pairwise as they come (O(n log n) copies)
+        std::vector<std::pair<ggml_tensor *, int64_t>> parts;
+        auto push_part = [&](ggml_tensor * t) {
+            parts.push_back({t, 1});
+            while (parts.size() >= 2 && parts[parts.size() - 2].second == parts.back().second) {
+                auto b = parts.back(); parts.pop_back();
+                auto & a = parts.back();
+                a = {ggml_concat(ctx0, a.first, b.first, 1), a.second + b.second};
+            }
+        };
+
         for (int64_t t0 = 0; t0 < n_tps; t0 += B) {
             const int64_t nb = std::min(B, n_tps - t0);
 
@@ -519,39 +559,67 @@ ggml_tensor * llama_model_mallard::graph::build_layer_attn_mla(
 
             ggml_tensor * top_k = ggml_cont(ctx0, ggml_top_k(ctx0, score, k));               // [k, nb] key cells
             cb(top_k, "top_k", il);
+            if (dense) {
+                // the whole-cache read below on this block's rows: unmask the selected keys, re-apply the causal mask
+                ggml_tensor * mask_all = ggml_reshape_3d(ctx0, ggml_fill(ctx0, m_b, -INFINITY), 1, n_kv, nb);
+                ggml_tensor * zeros    = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, k, nb), 0.0f);
+                ggml_tensor * sel      = ggml_set_rows(ctx0, mask_all, zeros, top_k);              // [1, n_kv, nb]
+                ggml_tensor * m_sel    = ggml_add(ctx0, ggml_reshape_2d(ctx0, sel, n_kv, nb), m_b); // [n_kv, nb]
+                cb(m_sel, "kq_mask_top_k", il);
+
+                ggml_tensor * q_lat_b  = ggml_cont(ctx0, ggml_view_3d(ctx0, q_lat, r, nb, H,
+                        q_lat->nb[1], q_lat->nb[2], t0*q_lat->nb[1]));                             // [r, nb, H]
+                ggml_tensor * q_rope_b = ggml_cont(ctx0, ggml_permute(ctx0, ggml_view_3d(ctx0, q, rot, H, nb,
+                        q->nb[1], q->nb[2], t0*q->nb[2]), 0, 2, 1, 3));                            // [rot, nb, H]
+
+                ggml_tensor * kq = ggml_mul_mat(ctx0, c_all, q_lat_b);                             // [n_kv, nb, H]
+                ggml_mul_mat_set_prec(kq, GGML_PREC_F32);
+                kq = ggml_mul(ctx0, kq, s_h);
+                ggml_tensor * kq_rope = ggml_mul_mat(ctx0, kr_all, q_rope_b);                      // [n_kv, nb, H]
+                ggml_mul_mat_set_prec(kq_rope, GGML_PREC_F32);
+                kq = ggml_add(ctx0, kq, kq_rope);
+                cb(kq, "kq", il);
+
+                kq = ggml_soft_max_ext(ctx0, kq, m_sel, kq_scale, 0.0f);
+                cb(kq, "kq_soft_max", il);
+
+                push_part(ggml_mul_mat(ctx0, c_t_all, kq));                                         // [r, nb, H]
+                continue;
+            }
+
             ggml_tensor * idx = ggml_reshape_1d(ctx0, top_k, k*nb);
 
             // gather the selected rows of every query in the block
             ggml_tensor * c_g  = ggml_get_rows(ctx0, c_rows,  idx);                           // [r, k*nb] f32
             ggml_tensor * kr_g = ggml_get_rows(ctx0, kr_rows, idx);                           // [G*rot, k*nb] f32
             cb(c_g, "latent_gathered", il);
-            c_g  = ggml_reshape_4d(ctx0, c_g, r, k, 1, nb);
+            c_g  = ggml_reshape_3d(ctx0, c_g, r, k, nb);
             kr_g = ggml_reshape_4d(ctx0, kr_g, rot, G, k, nb);
             kr_g = ggml_cont(ctx0, ggml_permute(ctx0, kr_g, 0, 2, 1, 3));                    // [rot, k, G, nb]
 
             // queries of the block with the heads in the GEMM's N dimension (one [k x H] GEMM per query row, not
-            // H matrix-vector products): q~ [r, H, 1, nb]; q^R [rot, rep, G, nb] (head h = g*rep + j)
-            ggml_tensor * q_lat_b = ggml_cont(ctx0, ggml_view_4d(ctx0, q_lat, r, H, 1, nb,
-                    q_lat->nb[2], q_lat->nb[1], q_lat->nb[1], t0*q_lat->nb[1]));             // [r, H, 1, nb]
+            // H matrix-vector products): q~ [r, H, nb]; q^R [rot, rep, G, nb] (head h = g*rep + j)
+            ggml_tensor * q_lat_b = ggml_cont(ctx0, ggml_view_3d(ctx0, q_lat, r, H, nb,
+                    q_lat->nb[2], q_lat->nb[1], t0*q_lat->nb[1]));                           // [r, H, nb]
             ggml_tensor * q_rope_b = ggml_cont(ctx0, ggml_view_4d(ctx0, q, rot, rep, G, nb,
                     q->nb[1], q->nb[1]*rep, q->nb[2], t0*q->nb[2]));                         // [rot, rep, G, nb]
 
-            ggml_tensor * kq = ggml_mul_mat(ctx0, c_g, q_lat_b);                              // [k, H, 1, nb]
+            ggml_tensor * kq = ggml_mul_mat(ctx0, c_g, q_lat_b);                              // [k, H, nb]
             ggml_mul_mat_set_prec(kq, GGML_PREC_F32);
 
-            // s_g of each selected key, per head: [k, H, 1, nb]
+            // s_g of each selected key, per head: [k, H, nb]
             ggml_tensor * sg = ggml_get_rows(ctx0, s2, idx);                                  // [G, k*nb]
             sg = ggml_reshape_3d(ctx0, sg, 1, G, k*nb);
             sg = ggml_repeat_4d(ctx0, sg, rep, G, k*nb, 1);                                   // [rep, G, k*nb]
             sg = ggml_reshape_2d(ctx0, sg, H, k*nb);
             sg = ggml_cont(ctx0, ggml_transpose(ctx0, sg));                                    // [k*nb, H]
-            sg = ggml_reshape_4d(ctx0, sg, k, nb, H, 1);
-            sg = ggml_cont(ctx0, ggml_permute(ctx0, sg, 0, 3, 1, 2));                         // [k, H, 1, nb]
+            sg = ggml_reshape_3d(ctx0, sg, k, nb, H);
+            sg = ggml_cont(ctx0, ggml_permute(ctx0, sg, 0, 2, 1, 3));                         // [k, H, nb]
             kq = ggml_mul(ctx0, kq, sg);
 
             ggml_tensor * kq_rope = ggml_mul_mat(ctx0, kr_g, q_rope_b);                       // [k, rep, G, nb]
             ggml_mul_mat_set_prec(kq_rope, GGML_PREC_F32);
-            kq = ggml_add(ctx0, kq, ggml_reshape_4d(ctx0, kq_rope, k, H, 1, nb));
+            kq = ggml_add(ctx0, kq, ggml_reshape_3d(ctx0, kq_rope, k, H, nb));
             cb(kq, "kq", il);
 
             // the causal mask at the selected cells
@@ -561,14 +629,18 @@ ggml_tensor * llama_model_mallard::graph::build_layer_attn_mla(
             // softmax per (row, head): the mask is per row, broadcast over the heads in dim 2
             kq = ggml_reshape_4d(ctx0, kq, k, 1, H, nb);
             kq = ggml_soft_max_ext(ctx0, kq, m_g, kq_scale, 0.0f);
-            kq = ggml_reshape_4d(ctx0, kq, k, H, 1, nb);
+            kq = ggml_reshape_3d(ctx0, kq, k, H, nb);
             cb(kq, "kq_soft_max", il);
 
-            ggml_tensor * c_t = ggml_cont(ctx0, ggml_transpose(ctx0, c_g));                   // [k, r, 1, nb]
-            ggml_tensor * o_b = ggml_mul_mat(ctx0, c_t, kq);                                  // [r, H, 1, nb]
-            o_b = ggml_cont(ctx0, ggml_permute(ctx0, o_b, 0, 2, 3, 1));                       // [r, nb, H, 1]
-            o_lat = o_lat ? ggml_concat(ctx0, o_lat, o_b, 1) : o_b;
+            // o = c_g^T P as an outer-product GEMM over the k selected rows: no transposed copy of the gathered rows
+            ggml_tensor * o_b = ggml_out_prod(ctx0, c_g, ggml_cont(ctx0, ggml_transpose(ctx0, kq)));    // [r, H, nb]
+            push_part(ggml_cont(ctx0, ggml_permute(ctx0, o_b, 0, 2, 1, 3)));                 // [r, nb, H]
         }
+        while (parts.size() > 1) {
+            auto b = parts.back(); parts.pop_back();
+            parts.back().first = ggml_concat(ctx0, parts.back().first, b.first, 1);
+        }
+        ggml_tensor * o_lat = parts[0].first;
         cb(o_lat, "o_lat", il);                                                               // [r, n_tps, H]
 
         ggml_tensor * o = ggml_mul_mat(ctx0, layer.wv_b, o_lat);
