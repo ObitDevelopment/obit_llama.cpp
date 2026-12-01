@@ -15,7 +15,7 @@ Status:
 | Arch, converter, quantize rules | Done. |
 | CPU parity on a tiny random model | Passes (see [Parity](#parity)). |
 | UD 3.1 recipe tool | Done (see [Quantization](#quantization)). |
-| CUDA | Runs end to end on A40 and H100 (section 6). Decode uses fused Mallard kernels (indexer + top-k, sparse read); fused prefill kernels are in progress. |
+| CUDA | Runs end to end on A40 and H100 (section 6). Decode and prefill use fused Mallard kernels (indexer + top-k, sparse read). |
 | Real-model (9B / 27B) parity | 9B run on H100 (section 3.1). |
 | Speculative decoding | Works with Qwen's own MTP head (section 6.1). |
 
@@ -261,6 +261,43 @@ vs mode 0.
 `GGML_CUDA_MALLARD_TOPK_COOP=0` launches the top-k without the cooperative-launch guarantee (its CTAs then
 rely on all of them being resident, which the launch size already ensures). `GGML_CUDA_MALLARD_TOPK_CPR` and
 `GGML_CUDA_MALLARD_ATTN_MIN_KEYS` override the CTA split of the top-k and of the read (tuning only).
+
+**Fused prefill ops.** When n_kv > k, ubatches of more than 8 rows from a single sequence (q4_1 latent cache) run the
+same two ops over all of their rows at once, in place of the blocked prefill. On CUDA both ops have prompt-sized
+kernels (`ggml/src/ggml-cuda/mallard-prefill.cu`):
+
+- indexer scores on tensor cores: the q8_0 key codes are exact in f16 and go into m16n8k16 MMAs against the query
+  split into two f16 planes (a power-of-two-scaled high plane and its residual). Each 32-key-dim block gets a fresh
+  fp32 accumulator, folded in with the block's scale d. The ReLU, head sum and mask follow in fp32. The rows go in
+  chunks, so the f32 score buffer stays within `GGML_CUDA_MALLARD_IX_SCORE_MB` (default 256) instead of growing with
+  n_rows x n_kv. The top-k is the decode op's radix select with the same tie rule. Keys other than q8_0 (d 64 / 128,
+  1-8 heads), or pre-sm_80 devices, use the decode op's SIMT scores.
+- sparse read: one CTA per query row over all of its selected keys, with plain f16 tensor-core operands (dequantized
+  latent, query, P) and fp32 accumulation and softmax. Before the read, a small kernel compacts each row's selection
+  to its unmasked cells. There are two variants: v16 (16-key tiles, three tiles in flight; 9B 16 heads x r 1024, 27B
+  24 heads x r 640) and v9 (32-key tiles; other ranks up to 1024 with 8 / 16 / 24 heads). Other shapes use the decode
+  kernel.
+
+Ubatches whose cache still fits in k (n_kv ≤ 4,096, so every row reads all of its cells) keep the whole-cache read.
+Inside a fused ubatch, a row with t + 1 ≤ k selects all of its cells, which gives the same read.
+
+All layers pass the graph's one KQ mask itself, not a per-layer view of it. The scheduler copies a host input to the
+device once per source tensor, so a view per layer would cost an n_kv x n_tps copy per layer (512 MiB per layer at
+262k, `-ub 512`) and its transfer on every ubatch. With the shared mask, peak memory at the defaults is the same as
+the blocked prefill's (llama-server at 262k on the A40, GPU memory after an 8k request: 9B 7,851 MiB vs 7,893, 27B
+20,743 MiB vs 20,773).
+
+KL against the blocked prefill (A40, wiki, TF32 off). The floor is the blocked prefill against itself at `-ub 256`.
+
+| model, context | mean KLD | p99 | p99.9 | KLD > 1 | same top |
+|---|---|---|---|---|---|
+| 9B, 8k | 4.8e-3 (floor 7.9e-3) | 0.031 (0.042) | 0.14 (0.19) | 1 (4) | 97.29% (97.13%) |
+| 27B, 8k | 3.1e-3 (3.8e-3) | 0.035 (0.038) | 0.10 (0.15) | 0 (0) | 97.94% (97.83%) |
+| 9B, 32k x 6 | 6.0e-3 (6.8e-3) | 0.039 (0.042) | 0.16 (0.21) | 20 (33) | 96.74% (96.49%) |
+
+`LLAMA_MALLARD_FUSED_PREFILL=0` keeps the blocked prefill. `GGML_CUDA_MALLARD_ATTN_PREFILL` picks the read: 1
+(default) is v16 where it serves and v9 elsewhere, 9 is v9 everywhere, and 0 is the decode kernel for every ubatch.
+`GGML_CUDA_MALLARD_IX_TC=0` scores with the SIMT kernel (the decode op's exact fp32 chains).
 
 **Small-kernel fusions (ggml-cuda, decode).** Each is bit-identical to the ops it replaces (same fp32 expressions and
 reduction order; `test-backend-ops` cases `CPY` bf16 round trip, `ROPE_BF16_ROUND`, `MALLARD_KNORM`), and
@@ -636,9 +673,20 @@ cmake --build build-cuda -j 16 --target llama-completion llama-server llama-benc
 # cache quantizers vs the reference: python tools/mallard/test_cachefmt.py --bin build-cuda/bin --release <release> --dev gpu
 ```
 
-Apart from the two fused decode ops (§1.2), the graph uses stock ggml ops. A backend without the fused ops runs them on
-the CPU; `LLAMA_MALLARD_FUSED_INDEXER=0` / `LLAMA_MALLARD_FUSED_ATTN=0` build the stock-op chains instead. On the CUDA
-backend (`ggml_backend_cuda_supports_op`):
+Apart from the two fused Mallard ops (§1.2, used for decode and prefill), the graph uses stock ggml ops. Where the
+device holding the cache cannot run the fused ops, the graph builds the stock-op chains. Switches (§1.2):
+
+- `LLAMA_MALLARD_FUSED_INDEXER=0` / `LLAMA_MALLARD_FUSED_ATTN=0`: use the stock-op chains in decode.
+- `LLAMA_MALLARD_FUSED_PREFILL=0`: use the blocked prefill instead of the fused prefill ops.
+- `GGML_CUDA_MALLARD_ATTN_PREFILL` (default 1): the prefill read; 1 = v16 where it serves, else v9; 9 = v9 only;
+  0 = the decode kernel.
+- `GGML_CUDA_MALLARD_IX_TC=0`: SIMT indexer scores for prompt-sized ubatches (default: tensor cores).
+- `GGML_CUDA_MALLARD_IX_SCORE_MB` (default 256): the indexer's f32 score buffer per chunk of rows.
+- `GGML_CUDA_MALLARD_ATTN_PRECISE`, `GGML_CUDA_MALLARD_ATTN_F16`, `GGML_CUDA_MALLARD_TOPK_COOP`,
+  `GGML_CUDA_MALLARD_TOPK_CPR`, `GGML_CUDA_MALLARD_ATTN_MIN_KEYS`: the decode kernels (§1.2).
+- `GGML_CUDA_MALLARD_FUSE=0`: turn off the small-kernel fusions.
+
+On the CUDA backend (`ggml_backend_cuda_supports_op`):
 
 | op | CUDA |
 |---|---|
@@ -647,7 +695,7 @@ backend (`ggml_backend_cuda_supports_op`):
 | cpy q4_1 → f32 of the strided rope-key view (not contiguous across rows) | supported by the type check, **unverified on device** |
 | `ggml_lightning_indexer` (fused DSA scores) | **not used**: the CUDA kernel needs 32 or 64 indexer heads; Mallard has 4 |
 | get_rows from q4_1 (decode gather) | supported |
-| `ggml_mallard_indexer_topk` (q8_0 / f16 / f32 indexer keys, up to 8 rows), `ggml_mallard_sparse_attn` (q4_1 latent rows) | supported (`ggml-cuda/mallard.cu`) |
+| `ggml_mallard_indexer_topk` (q8_0 / f16 / f32 indexer keys), `ggml_mallard_sparse_attn` (q4_1 latent rows) | supported (`ggml-cuda/mallard.cu`; prompt-sized ubatches in `ggml-cuda/mallard-prefill.cu`) |
 
 Speed. These are A40 numbers: 9B UD-Q4_K_XL (5.48 GiB), llama-bench `-ngl 99`, nvcc 12.6
 with gcc 11, sm_86. The depth rows use `-ub 256 -d <depth>`. Gather is on by default
@@ -670,8 +718,8 @@ llama-completion gives 81.6 tok/s eval, and llama-server answers a /v1/chat/comp
 With the fused decode ops (§1.2) tg128 is 82.5 / 80.7 / 75.4 tok/s at d8192 / d32768 / d131072 (`-ub 512`); the
 current numbers for both models are in [Performance](#performance).
 
-The release's HF reference with its own gather gets about 12 tok/s at 16k-64k. Long-context prefill is still the
-whole-cache read (§7 item 1 (b)).
+The release's HF reference with its own gather gets about 12 tok/s at 16k-64k. Long-context prefill uses the fused
+prefill ops (§1.2, "Fused prefill ops").
 
 ### 6.1 Speculative decoding with Qwen's MTP head
 
