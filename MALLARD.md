@@ -235,7 +235,7 @@ On an A40, against the one-shot read:
 - `ggml_mallard_sparse_attn(q~, q_rope, cache rows, s, idx, mask, scale)`: the absorbed read over the selected cells
   in one kernel. It gathers the selected q4_1 rows with cp.async (the next 32-key tile is in flight while one
   computes), dequantizes the latent straight into f16 tensor-core MMA fragments as hi/lo pairs (x = hi + lo, fp32
-  accumulation: near-fp32 products, relative error ~1e-6 on o_lat), computes the rope term q_rope . kr_g in fp32 from
+  accumulation: near-fp32 products, relative error ~3e-7 on o_lat), computes the rope term q_rope . kr_g in fp32 from
   the staged codes, and runs an fp32 online softmax between the two products. The keys are split over CTAs and merged
   by a small reduce kernel. The output is o_lat [r, n_tps, H], so W_uv stays a mul_mat.
 
@@ -245,11 +245,20 @@ the stock-op chain for it instead (and on other backends).
 
 `LLAMA_MALLARD_FUSED_INDEXER=0` / `LLAMA_MALLARD_FUSED_ATTN=0` fall back to the stock-op chains (for parity runs).
 `GGML_CUDA_MALLARD_ATTN_F16=1` makes the read round q~, c and P to f16 once instead of splitting them (o_lat error ~1e-4 relative, which W_uv / W_o grow to ~2e-3 at the attention
-output). `GGML_CUDA_MALLARD_ATTN_PRECISE` sets how the read accumulates (experimental): 0 = one tensor-core
-accumulator chain per split and an fp32 split merge; 1 (default) = a fresh accumulator per 32-key tile of c^T P,
-added to the running output with an fp32 fma, and the split merge in fp64; 2 = as 1, plus a fresh accumulator per
-16-lane latent slice of the scores. A tensor core's f32 accumulator is not IEEE-rounded, so a long chain loses
-accuracy. `GGML_CUDA_MALLARD_TOPK_COOP=0` launches the top-k without the cooperative-launch guarantee (its CTAs then
+output). `GGML_CUDA_MALLARD_ATTN_PRECISE` sets how the read accumulates. A tensor core's f32 accumulator is not
+IEEE-rounded, so its error grows with the length of an accumulation chain.
+- 0: one accumulator chain per split for c^T P (up to the split's key count) and for the scores (r/8 latent lanes per
+  warp), and an fp32 split merge.
+- 1: a fresh accumulator per 32-key tile of c^T P, added to the running output with an fp32 fma, and the split merge
+  (weights, their sum, the weighted partials) in fp64.
+- 2 (default): as 1, plus a fresh accumulator per 16-lane latent slice of the scores, summed with fp32 adds.
+
+Measured on the 9B (A40, wiki at 32k, 24 decode rows x 16 heads at the first converted layer), o_lat rel-L2 error vs an
+fp64 recompute from the same inputs, median / max: 0 = 5.6e-7 / 3.1e-6, 1 = 3.9e-7 / 2.8e-6, 2 = 2.9e-7 / 1.0e-6
+(the stock-op read with TF32 off: 9.4e-8 / 6.5e-7). tg128 at depth 32768 costs 1.2% (9B) and 1.0% (27B) for mode 2
+vs mode 0.
+
+`GGML_CUDA_MALLARD_TOPK_COOP=0` launches the top-k without the cooperative-launch guarantee (its CTAs then
 rely on all of them being resident, which the launch size already ensures). `GGML_CUDA_MALLARD_TOPK_CPR` and
 `GGML_CUDA_MALLARD_ATTN_MIN_KEYS` override the CTA split of the top-k and of the read (tuning only).
 
