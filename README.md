@@ -47,18 +47,21 @@ Release checks, run on an NVIDIA A40 with both sizes at UD-Q4_K_XL:
   H100). That is above the bar derived from the qwen35 floor, but it is the release's own level against itself at a
   different prefill chunking (1.9e-3 / 2.1e-3). Expect 4-bit latent noise of that size; FORMAT.md §8 has the
   reference's own floors. Decode-vs-prefill (G3) passes on the H100.
-- **Speed (A40, 9B UD-Q4_K_XL, `-ngl 99`):** slower than stock llama.cpp on stock Qwen today. The full table, with
-  stock llama.cpp, this fork and the hardware limit side by side, is in
-  [MALLARD.md, Performance](MALLARD.md#performance).
-  - tg128 at depth 0 / 8k / 32k / 131k: this fork 82 / 49 / 40 / 23 tok/s; stock llama.cpp on Qwen3.5-9B
-    88 / 84 / 75 / 52; the limit for Mallard on the A40 108 / 108 / 107 / 105.
+- **Speed (A40, 9B UD-Q4_K_XL, `-ngl 99`):** decode is at parity with stock llama.cpp on stock Qwen at 8k and faster
+  from 32k on; prefill is slower. The full table, with stock llama.cpp, this fork and the hardware limit side by side,
+  is in [MALLARD.md, Performance](MALLARD.md#performance).
+  - tg128 at depth 0 / 8k / 32k / 131k: this fork 84 / 82 / 81 / 75 tok/s; stock llama.cpp on Qwen3.5-9B
+    88 / 84 / 75 / 52; the limit for Mallard on the A40 108 / 108 / 107 / 105. The 27B: 28.7 / 28.4 / 28.1 / 27.0
+    against 30.0 / 29.1 / 27.0 / 20.7.
   - Decode reads only the top-4096 selected latent rows (the decode gather, on by default;
     `LLAMA_MALLARD_DECODE_GATHER=0` restores the whole-cache read, 8.8 tok/s at 32k).
   - Prefill runs in blocks of prompt rows, so its scratch memory stays small at any context (MALLARD.md section 1.2).
     pp512 at 8k / 32k / 131k depth is 1,759 / 559 / 214 tok/s on the 9B and 641 / 211 / 103 on the 27B.
   - Several server slots share one cache, and every decode step currently scans all of it. So 4 busy slots give about
     the same total throughput as 1.
-  - Fused indexer, top-k and sparse-attention CUDA kernels are in progress (Mallard 1.1).
+  - Decode runs on fused CUDA kernels: indexer score + top-k over the stored keys, and one sparse-attention read of
+    the selected q4_1 rows (`LLAMA_MALLARD_FUSED_INDEXER=0` / `LLAMA_MALLARD_FUSED_ATTN=0` restore the stock ops).
+    Fused prefill kernels are in progress.
 - **Long-context logit checks:** a few copy-heavy positions are very sensitive to engine noise, in the HF release too.
   A chunk-size change alone moves the release's own logits by KL 0.36 on one 32k row. Compare engines over several
   rows (MALLARD.md section 7, item 9).
